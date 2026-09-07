@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type DragEvent } from 'react'
-import { useStore, selectRunning } from '../store'
+import { useStore, selectRunning, queuePendingSticker } from '../store'
 import { useSettings } from '../settings'
 import { t } from '../i18n'
 import { net, setCompletionHandler, matchDangerClient } from '../net'
 import type { DangerRule } from '../protocol'
 import type { ServerMessage } from '../protocol'
+import {
+  useStickerStore,
+  extractParamsFromTemplate,
+  type Sticker,
+} from '../stickers'
+import { StickerPanel } from './StickerPanel'
+import { StickerModal } from './StickerModal'
 
 let seq = 0
 
@@ -49,6 +56,17 @@ export function InputBar() {
   const [comp, setComp] = useState<CompState | null>(null)
   /** 危险命令待确认状态(前端预检;服务端仍是权威拦截层) */
   const [danger, setDanger] = useState<{ rule: DangerRule; text: string } | null>(null)
+
+  // 表情包相关状态
+  const [showStickerPanel, setShowStickerPanel] = useState(false)
+  const [showStickerModal, setShowStickerModal] = useState(false)
+  const [editingSticker, setEditingSticker] = useState<Sticker | null>(null)
+  const [initialTemplateForModal, setInitialTemplateForModal] = useState('')
+  const [stickerPlaceholderErr, setStickerPlaceholderErr] = useState<string | null>(null)
+
+  const stickerSettings = useStickerStore((s) => s.settings)
+  const recordStickerUsage = useStickerStore((s) => s.recordUsage)
+
   const inputRef = useRef<HTMLInputElement>(null)
   const tokenRef = useRef(0)
   const contextRef = useRef<{ text: string; cursor: number } | null>(null)
@@ -86,13 +104,24 @@ export function InputBar() {
       inputRef.current?.blur()
     }
 
+    const handleSaveSticker = (e: Event) => {
+      const custom = e as CustomEvent<{ text: string }>
+      if (custom.detail?.text) {
+        setEditingSticker(null)
+        setInitialTemplateForModal(custom.detail.text)
+        setShowStickerModal(true)
+      }
+    }
+
     window.addEventListener('kissa:fill-input', handleFill)
     window.addEventListener('kissa:focus-input', handleFocus)
     window.addEventListener('kissa:blur-input', handleBlur)
+    window.addEventListener('kissa:save-as-sticker', handleSaveSticker)
     return () => {
       window.removeEventListener('kissa:fill-input', handleFill)
       window.removeEventListener('kissa:focus-input', handleFocus)
       window.removeEventListener('kissa:blur-input', handleBlur)
+      window.removeEventListener('kissa:save-as-sticker', handleSaveSticker)
     }
   }, [])
 
@@ -224,9 +253,27 @@ export function InputBar() {
     return false
   }
 
-  const submit = (confirmed = false) => {
-    const text = value
+  const submit = (confirmed = false, overrideText?: string) => {
+    const text = overrideText !== undefined ? overrideText : value
     if (!text.trim()) return
+
+    // 占位符残留检测
+    const placeholderMatch = /\{([a-zA-Z0-9_-]+)\}/.exec(text)
+    if (placeholderMatch && placeholderMatch.index !== undefined) {
+      setStickerPlaceholderErr(tr.stickerPlaceholderMissing(placeholderMatch[1]))
+      requestAnimationFrame(() => {
+        const el = inputRef.current
+        if (el) {
+          el.focus()
+          el.setSelectionRange(
+            placeholderMatch.index,
+            placeholderMatch.index + placeholderMatch[0].length,
+          )
+        }
+      })
+      return
+    }
+    setStickerPlaceholderErr(null)
 
     // 记录到历史
     if (!text.startsWith('/')) {
@@ -269,6 +316,50 @@ export function InputBar() {
     net.send({ type: 'command', text, clientMsgId: `c${Date.now()}-${seq++}`, confirmed })
   }
 
+  const handleSelectSticker = (st: Sticker) => {
+    recordStickerUsage(st.id)
+    setStickerPlaceholderErr(null)
+
+    const rawTemplate = st.commandTemplate
+    const params = extractParamsFromTemplate(rawTemplate)
+
+    queuePendingSticker({
+      text: rawTemplate,
+      name: st.label,
+      image: st.image,
+      icon: st.icon,
+      successIcon: st.successIcon,
+      failureIcon: st.failureIcon,
+    })
+
+    if (params.length > 0) {
+      setValue(rawTemplate)
+      historyIdxRef.current = -1
+      requestAnimationFrame(() => {
+        const el = inputRef.current
+        if (!el) return
+        el.focus()
+        const m = /\{([a-zA-Z0-9_-]+)\}/.exec(rawTemplate)
+        if (m && m.index !== undefined) {
+          el.setSelectionRange(m.index, m.index + m[0].length)
+        }
+      })
+    } else {
+      if (stickerSettings.clickToSendWithoutParams && !st.isDangerous && !running) {
+        setValue(rawTemplate)
+        setTimeout(() => {
+          submit(false, rawTemplate)
+        }, 0)
+      } else {
+        setValue(rawTemplate)
+        historyIdxRef.current = -1
+        requestAnimationFrame(() => {
+          inputRef.current?.focus()
+        })
+      }
+    }
+  }
+
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     // Ctrl+C:运行中即中断(经典终端行为);未运行时保持浏览器默认(复制)
     if (e.ctrlKey && e.key.toLowerCase() === 'c' && running) {
@@ -284,6 +375,30 @@ export function InputBar() {
       inputRef.current?.blur()
       window.dispatchEvent(new CustomEvent('kissa:focus-pager'))
       return
+    }
+
+    // 如果存在占位符，Tab 键用于在占位符之间循环跳转
+    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && (!comp || comp.items.length === 0)) {
+      const el = inputRef.current
+      if (el) {
+        const matches: Array<{ start: number; end: number }> = []
+        const re = /\{([a-zA-Z0-9_-]+)\}/g
+        let m: RegExpExecArray | null
+        while ((m = re.exec(value)) !== null) {
+          matches.push({ start: m.index, end: m.index + m[0].length })
+        }
+
+        if (matches.length > 0) {
+          e.preventDefault()
+          const curEnd = el.selectionEnd ?? 0
+          let nextMatch = matches.find((item) => item.start >= curEnd)
+          if (!nextMatch) {
+            nextMatch = matches[0]!
+          }
+          el.setSelectionRange(nextMatch.start, nextMatch.end)
+          return
+        }
+      }
     }
 
     if (comp && comp.items.length > 0) {
@@ -437,6 +552,45 @@ export function InputBar() {
           </div>
         )}
 
+        {/* 参数占位符残留错误提示 */}
+        {stickerPlaceholderErr && (
+          <div className="absolute bottom-full left-12 z-20 mb-2 flex items-center gap-1.5 rounded-xl border border-danger/40 bg-panel px-3 py-1.5 text-[12px] text-danger shadow-lg shadow-danger/10 animate-in fade-in slide-in-from-bottom-1 duration-150">
+            <span>⚠️</span>
+            <span>{stickerPlaceholderErr}</span>
+            <span className="text-[11px] text-ink-2 ml-1">({tr.stickerFillParamTip})</span>
+          </div>
+        )}
+
+        {/* 表情包弹出选择面板 */}
+        <StickerPanel
+          isOpen={showStickerPanel}
+          onClose={() => setShowStickerPanel(false)}
+          onSelectSticker={handleSelectSticker}
+          onOpenAddModal={() => {
+            setShowStickerPanel(false)
+            setEditingSticker(null)
+            setInitialTemplateForModal('')
+            setShowStickerModal(true)
+          }}
+          onOpenEditModal={(st) => {
+            setShowStickerPanel(false)
+            setEditingSticker(st)
+            setInitialTemplateForModal(st.commandTemplate)
+            setShowStickerModal(true)
+          }}
+        />
+
+        {/* 表情包新增 / 编辑弹窗 */}
+        <StickerModal
+          isOpen={showStickerModal}
+          sticker={editingSticker}
+          initialTemplate={initialTemplateForModal}
+          onClose={() => {
+            setShowStickerModal(false)
+            setEditingSticker(null)
+          }}
+        />
+
         {/* 左侧:运行中显示停止 */}
         <div className="flex items-center gap-1 pb-1.5">
           {running ? (
@@ -464,7 +618,7 @@ export function InputBar() {
         </div>
 
         {/* 输入框 */}
-        <div className="flex min-h-[46px] flex-1 items-center rounded-xl border border-line bg-canvas px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand">
+        <div className="flex min-h-[46px] flex-1 items-center rounded-xl border border-line bg-canvas px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand relative">
           <span className="font-mono-term mr-2 text-sm text-brand-deep">❯</span>
           <input
             ref={inputRef}
@@ -474,6 +628,7 @@ export function InputBar() {
               historyIdxRef.current = -1
               setComp(null)
               setDanger(null)
+              if (stickerPlaceholderErr) setStickerPlaceholderErr(null)
             }}
             onKeyDown={onKeyDown}
             spellCheck={false}
@@ -491,6 +646,26 @@ export function InputBar() {
             className="font-mono-term term-fs min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-ink-2"
           />
         </div>
+
+        {/* 表情包快捷入口按钮 (移至输入框外, 与发送键并列摆放且尺寸一致 h-11 w-11) */}
+        <button
+          type="button"
+          data-sticker-trigger
+          onClick={() => setShowStickerPanel((v) => !v)}
+          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line bg-panel text-ink shadow-sm transition-all hover:bg-ink/5 active:scale-95 ${
+            showStickerPanel
+              ? 'border-brand ring-2 ring-brand/30 bg-brand-bg text-brand-deep'
+              : 'text-ink-2 hover:text-ink'
+          }`}
+          title={tr.stickersTitle}
+        >
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+            <line x1="9" y1="9" x2="9.01" y2="9" strokeWidth="3" />
+            <line x1="15" y1="9" x2="15.01" y2="9" strokeWidth="3" />
+          </svg>
+        </button>
 
         {/* 右侧:圆形绿色发送钮 */}
         <button

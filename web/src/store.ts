@@ -17,11 +17,16 @@ export type OutputStatus = 'running' | 'done' | 'failed' | 'ended'
 
 export interface ChatMessage {
   id: string
-  kind: 'command' | 'output' | 'system'
+  kind: 'command' | 'output' | 'system' | 'sticker'
   ts: number
+  // sticker 独立图片气泡
+  image?: string
+  stickerName?: string
   // command
   text?: string
   cwd?: string | null
+  /** 发送命令时携带的表情包图标 (emoji) */
+  stickerIcon?: string
   // output
   commandId?: string
   content?: string
@@ -34,6 +39,40 @@ export interface ChatMessage {
   /** 是否以分页长文本卡片气泡呈现 */
   isPager?: boolean
   program?: string
+  /** 命令关联的专属完成态图标 */
+  stickerSuccessIcon?: string
+  stickerFailureIcon?: string
+}
+
+export interface PendingStickerMeta {
+  text: string
+  name?: string
+  image?: string
+  icon?: string
+  successIcon?: string
+  failureIcon?: string
+  ts: number
+}
+
+const pendingStickers: PendingStickerMeta[] = []
+
+export function queuePendingSticker(meta: Omit<PendingStickerMeta, 'ts'>) {
+  pendingStickers.push({ ...meta, ts: Date.now() })
+  if (pendingStickers.length > 20) pendingStickers.shift()
+}
+
+export function consumePendingSticker(cmdText: string): PendingStickerMeta | null {
+  const trimmed = cmdText.trim()
+  const now = Date.now()
+  while (pendingStickers.length > 0 && now - pendingStickers[0]!.ts > 60_000) {
+    pendingStickers.shift()
+  }
+  const idx = pendingStickers.findIndex((s) => s.text === trimmed)
+  if (idx !== -1) {
+    const [found] = pendingStickers.splice(idx, 1)
+    return found || null
+  }
+  return null
 }
 
 /** 当前活跃的交互输入请求(气泡内嵌输入组件的数据) */
@@ -169,20 +208,44 @@ export const useStore = create<AppState>()((set) => ({
       }
       case 'command_start': {
         const isPager = isPagerCommandClient(msg.text)
+        const stickerMeta = consumePendingSticker(msg.text)
+        const newMsgs: ChatMessage[] = []
+
+        // 如果命令有关联表情包(图片或图标), 先发送独立的表情包图片气泡(如截图所示)
+        if (stickerMeta && (stickerMeta.image || stickerMeta.icon)) {
+          newMsgs.push({
+            id: `stk-${msg.commandId}`,
+            kind: 'sticker',
+            ts: msg.startedAt,
+            image: stickerMeta.image,
+            stickerIcon: stickerMeta.icon,
+            stickerName: stickerMeta.name,
+          })
+        }
+
+        newMsgs.push(
+          {
+            id: `cmd-${msg.commandId}`,
+            kind: 'command',
+            ts: msg.startedAt,
+            text: msg.text,
+            cwd: msg.cwd,
+          },
+          {
+            id: `out-${msg.commandId}`,
+            kind: 'output',
+            ts: msg.startedAt,
+            commandId: msg.commandId,
+            content: '',
+            status: 'running',
+            isPager,
+            stickerSuccessIcon: stickerMeta?.successIcon,
+            stickerFailureIcon: stickerMeta?.failureIcon,
+          },
+        )
+
         set((s) => ({
-          messages: [
-            ...s.messages,
-            { id: `cmd-${msg.commandId}`, kind: 'command', ts: msg.startedAt, text: msg.text, cwd: msg.cwd },
-            {
-              id: `out-${msg.commandId}`,
-              kind: 'output',
-              ts: msg.startedAt,
-              commandId: msg.commandId,
-              content: '',
-              status: 'running',
-              isPager,
-            },
-          ],
+          messages: [...s.messages, ...newMsgs],
         }))
         break
       }

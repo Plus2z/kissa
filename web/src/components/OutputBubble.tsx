@@ -4,6 +4,7 @@ import { useStore, COLLAPSE_THRESHOLD } from '../store'
 import { net } from '../net'
 import { useSettings } from '../settings'
 import { t, type Language } from '../i18n'
+import { useStickerStore } from '../stickers'
 import { Avatar } from './Avatar'
 import { DiffView, JsonView } from './StructuredViews'
 import { AnsiText } from '../ansi'
@@ -104,6 +105,7 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
   const togglePager = useStore((s) => s.togglePager)
   const termAvatar = useSettings((s) => s.termAvatar)
   const language = useSettings((s) => s.language)
+  const stickerSettings = useStickerStore((s) => s.settings)
   const inputRequest = useStore((s) => s.inputRequest)
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
   const [answered, setAnswered] = useState<string | null>(null)
@@ -244,6 +246,13 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
             {msg.durationMs !== undefined && (
               <span className="text-[10px] text-ink-2">{fmtDuration(msg.durationMs)}</span>
             )}
+            {stickerSettings.showCompletionSticker && (msg.status === 'done' || msg.status === 'failed') && (
+              <span className="text-[12px] select-none leading-none ml-0.5 animate-in zoom-in-50 duration-200">
+                {msg.status === 'done'
+                  ? (msg.stickerSuccessIcon || stickerSettings.defaultSuccessIcon || '🎉')
+                  : (msg.stickerFailureIcon || stickerSettings.defaultFailureIcon || '💥')}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {!msg.structured && lines.length > 10 && (
@@ -294,6 +303,40 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
             <AnsiText text={lines.join('\n')} />
           </pre>
         )}
+
+        {/* 成功 / 报错 自定义回复表情包图片 */}
+        {msg.status === 'done' && stickerSettings.successReply?.enabled && stickerSettings.successReply.image && (
+          <div className="border-t border-line/40 px-3.5 py-2.5 bg-canvas/30">
+            <img
+              src={stickerSettings.successReply.image}
+              alt="Success Reply Sticker"
+              className="max-h-32 max-w-[140px] rounded-xl object-contain shadow-xs select-none"
+            />
+          </div>
+        )}
+        {msg.status === 'failed' && stickerSettings.failureReply?.enabled && stickerSettings.failureReply.image && (
+          <div className="border-t border-line/40 px-3.5 py-2.5 bg-canvas/30">
+            <img
+              src={stickerSettings.failureReply.image}
+              alt="Failure Reply Sticker"
+              className="max-h-32 max-w-[140px] rounded-xl object-contain shadow-xs select-none"
+            />
+          </div>
+        )}
+
+        {/* 需要输入 sudo 密码时回复表情包图片 */}
+        {activeInput &&
+          (activeInput.kind === 'password' || /password|sudo/i.test(activeInput.prompt)) &&
+          stickerSettings.sudoReply?.enabled &&
+          stickerSettings.sudoReply.image && (
+            <div className="border-t border-line/40 px-3.5 py-2.5 bg-canvas/30">
+              <img
+                src={stickerSettings.sudoReply.image}
+                alt="Sudo Password Prompt Sticker"
+                className="max-h-32 max-w-[140px] rounded-xl object-contain shadow-xs select-none"
+              />
+            </div>
+          )}
 
         {/* 等待输入:气泡内嵌作答;已提交则显示遮蔽态,历史不暴露明文 */}
         {activeInput ? (

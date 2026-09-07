@@ -28,6 +28,11 @@ export function CommandBubble({ msg }: { msg: ChatMessage }) {
     window.dispatchEvent(new CustomEvent('kissa:fill-input', { detail: { text: msg.text } }))
   }
 
+  const saveAsSticker = () => {
+    if (!msg.text) return
+    window.dispatchEvent(new CustomEvent('kissa:save-as-sticker', { detail: { text: msg.text } }))
+  }
+
   const menuItems: ContextMenuItem[] = [
     {
       label: tr.copyCommand,
@@ -49,6 +54,13 @@ export function CommandBubble({ msg }: { msg: ChatMessage }) {
       ),
       onClick: fillCommand,
     },
+    {
+      label: tr.stickerSaveAs,
+      icon: (
+        <span className="text-[12px] leading-none">😀</span>
+      ),
+      onClick: saveAsSticker,
+    },
   ]
 
   return (
@@ -62,9 +74,14 @@ export function CommandBubble({ msg }: { msg: ChatMessage }) {
           }}
           className="inline-block max-w-full cursor-context-menu rounded-2xl rounded-br-sm bg-bubble-out px-4 py-2.5 shadow-sm transition-opacity hover:opacity-95"
         >
-          <div className="font-mono-term term-fs text-bubble-out-ink break-all leading-relaxed">
+          <div className="font-mono-term term-fs text-bubble-out-ink break-all leading-relaxed flex items-baseline">
+            {msg.stickerIcon && (
+              <span className="mr-2 select-none text-base leading-none self-center">
+                {msg.stickerIcon}
+              </span>
+            )}
             <span className="mr-1.5 opacity-70">❯</span>
-            {msg.text}
+            <span>{msg.text}</span>
           </div>
         </div>
         <div className="mt-1 flex items-center justify-end gap-2 pr-1 text-[11px] text-ink-2">

@@ -4,6 +4,7 @@ import { useStore } from '../store'
 import { CommandBubble } from './CommandBubble'
 import { OutputBubble } from './OutputBubble'
 import { SystemBubble } from './SystemBubble'
+import { StickerBubble } from './StickerBubble'
 
 export interface MessageListHandle {
   scrollToIndex: (index: number) => void
@@ -31,6 +32,7 @@ export const MessageList = forwardRef<MessageListHandle>((_props, ref) => {
         initialTopMostItemIndex={Math.max(0, messages.length - 1)}
         followOutput={'auto'}
         itemContent={(_i, msg) => {
+          if (msg.kind === 'sticker') return <StickerBubble key={msg.id} msg={msg} />
           if (msg.kind === 'command') return <CommandBubble key={msg.id} msg={msg} />
           if (msg.kind === 'output') return <OutputBubble key={msg.id} msg={msg} />
           return <SystemBubble key={msg.id} msg={msg} />

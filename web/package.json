@@ -1,6 +1,6 @@
 {
   "name": "@kissa/web",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.11.1",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/headless": "^5.5.0",
     "@xterm/xterm": "^5.5.0",

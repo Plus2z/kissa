@@ -21,6 +21,7 @@ export function Avatar({
   className?: string
 }) {
   const sysAvatarAvailable = useSettings((s) => s.sysAvatarAvailable)
+  const sysAvatarUrl = useSettings((s) => s.sysAvatarUrl)
 
   if (cfg?.kind === 'image') {
     return (
@@ -44,13 +45,16 @@ export function Avatar({
   }
   // 默认
   if (kind === 'user' && sysAvatarAvailable) {
-    return (
-      <img
-        src={authenticatedApiUrl('/api/user-avatar')}
-        alt="系统用户头像"
-        className={`shrink-0 rounded-lg border border-line object-cover shadow-sm ${className}`}
-      />
-    )
+    const avatarSrc = sysAvatarUrl || authenticatedApiUrl('/api/user-avatar')
+    if (avatarSrc) {
+      return (
+        <img
+          src={avatarSrc}
+          alt="系统用户头像"
+          className={`shrink-0 rounded-lg border border-line object-cover shadow-sm ${className}`}
+        />
+      )
+    }
   }
   if (kind === 'term') {
     return (

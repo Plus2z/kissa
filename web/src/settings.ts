@@ -4,7 +4,8 @@
  */
 
 import { create } from 'zustand'
-import { apiFetch } from './auth'
+import { isTauri } from '@tauri-apps/api/core'
+import { apiFetch, authenticatedApiUrl } from './auth'
 import type { Language } from './i18n'
 
 export type ThemeMode = 'light' | 'dark' | 'auto'
@@ -139,6 +140,8 @@ export interface SettingsState {
   termAvatar: AvatarCfg
   /** 系统用户头像是否可用(运行时探测,不持久化) */
   sysAvatarAvailable: boolean
+  /** 系统用户头像 URL (运行时响应式状态,桌面端为 data URL,不持久化) */
+  sysAvatarUrl: string | null
   setTheme: (t: ThemeMode) => void
   setBubbleTheme: (b: BubbleTheme) => void
   setColorScheme: (c: ColorSchemeId) => void
@@ -148,6 +151,7 @@ export interface SettingsState {
   setUserAvatar: (a: AvatarCfg) => void
   setTermAvatar: (a: AvatarCfg) => void
   setSysAvatarAvailable: (v: boolean) => void
+  setSysAvatarUrl: (url: string | null) => void
 }
 
 const KEY = 'kissa.settings'
@@ -189,6 +193,7 @@ export const useSettings = create<SettingsState>()((set) => {
   return {
     ...init,
     sysAvatarAvailable: false,
+    sysAvatarUrl: null,
     setTheme: (theme) => set({ theme }),
     setBubbleTheme: (bubbleTheme) => set({ bubbleTheme }),
     setColorScheme: (colorScheme) => set({ colorScheme }),
@@ -198,6 +203,7 @@ export const useSettings = create<SettingsState>()((set) => {
     setUserAvatar: (userAvatar) => set({ userAvatar }),
     setTermAvatar: (termAvatar) => set({ termAvatar }),
     setSysAvatarAvailable: (sysAvatarAvailable) => set({ sysAvatarAvailable }),
+    setSysAvatarUrl: (sysAvatarUrl) => set({ sysAvatarUrl }),
   }
 })
 
@@ -264,7 +270,25 @@ export async function hydrateSettingsFromServer(): Promise<void> {
       apiFetch('/api/settings'),
       apiFetch('/api/user-avatar', { method: 'HEAD' }),
     ])
-    useSettings.getState().setSysAvatarAvailable(avatarRes.ok)
+    if (avatarRes.ok) {
+      if (typeof window !== 'undefined' && isTauri()) {
+        const getRes = await apiFetch('/api/user-avatar', { method: 'GET' })
+        if (getRes.ok) {
+          const url = await getRes.text()
+          useSettings.getState().setSysAvatarUrl(url)
+          useSettings.getState().setSysAvatarAvailable(true)
+        } else {
+          useSettings.getState().setSysAvatarAvailable(false)
+          useSettings.getState().setSysAvatarUrl(null)
+        }
+      } else {
+        useSettings.getState().setSysAvatarUrl(authenticatedApiUrl('/api/user-avatar'))
+        useSettings.getState().setSysAvatarAvailable(true)
+      }
+    } else {
+      useSettings.getState().setSysAvatarAvailable(false)
+      useSettings.getState().setSysAvatarUrl(null)
+    }
     if (!res.ok) return
     const remote = (await res.json()) as Partial<Snapshot>
     const cur = useSettings.getState()

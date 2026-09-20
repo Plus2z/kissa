@@ -56,9 +56,10 @@ export const DANGER_RULES: DangerRule[] = [
   },
   {
     id: 'git-push-force',
-    pattern: String.raw`\bgit\s+push\s+[^|;&]*(\s|=)(-f|--force)(\s|=|$|(?!\w))`,
+    pattern: String.raw`\bgit\s+push\b[^|;&]*(\s|=)(-f\b|--force\b)`,
     message: '强制推送会覆盖远端历史,他人的提交可能丢失',
   },
+
 ]
 
 /** 编译好的匹配器(服务端内部用) */

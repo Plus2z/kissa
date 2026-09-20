@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kissa-core",
+    "crates/kissa-server",
+    "crates/kissa-tauri",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+authors = ["Plus2z"]
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tokio-stream = "0.1"
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+regex = "1.11"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+portable-pty = "0.8"
+tempfile = "3"
+dirs = "6"
+nix = { version = "0.29", features = ["signal", "process", "hostname"] }
+chrono = "0.4"
+
+rand = "0.8"

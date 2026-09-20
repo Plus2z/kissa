@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "kissa",
+  "version": "0.3.0",
+  "identifier": "com.kissa.terminal",
+  "build": {
+    "beforeDevCommand": "npm run dev -w web",
+    "beforeBuildCommand": "npm run build -w web",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Kissa",
+        "width": 1080,
+        "height": 760,
+        "minWidth": 640,
+        "minHeight": 440
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "../../web/public/icon.png"
+    ],
+    "copyright": "2026 Plus2z",
+    "shortDescription": "Kissa Terminal with Truth Layer",
+    "longDescription": "Kissa: Truth Layer is physical fact, bubbles are augmented view"
+  }
+}

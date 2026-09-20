@@ -159,6 +159,19 @@ class TruthLayer {
     this.resizeObserver.observe(el)
     term.focus()
     onResize(term.cols, term.rows)
+
+    if (typeof document !== 'undefined' && 'fonts' in document) {
+      void document.fonts.ready.then(() => {
+        if (this.term === term && this.fit) {
+          try {
+            this.fit.fit()
+            onResize(term.cols, term.rows)
+          } catch {
+            /* 忽略瞬态尺寸 */
+          }
+        }
+      })
+    }
   }
 
   updateOptions(opts: TerminalDisplayOptions): void {

@@ -1,18 +1,22 @@
 /**
- * 网络单例:WsClient ↔ store ↔ 真相层 的接线 + 会话续接(attach)。
+ * 网络单例:ITransport ↔ store ↔ 真相层 的接线 + 会话续接(attach)。
  *
  * - raw 消息直走真相层,其余进增强层(聊天状态)
  * - 每条带 seq 的消息推进 lastSeq;连接建立即发 attach(带上次会话 id),
  *   会话仍在则服务端补发 replay(原始字节 + 错过的标注),实现断线/刷新不丢状态
  * - 危险命令规则从服务端拉取,前后端共用同一份
+ * - 底层自动适配 Tauri 原生 IPC 与 Web 浏览器 WebSocket 传输
  */
 
-import { WsClient } from './ws'
+import { isTauri } from '@tauri-apps/api/core'
+import type { ITransport } from './transport/types'
+import { WebSocketTransport } from './transport/ws'
+import { TauriTransport } from './transport/tauri'
 import { useStore } from './store'
 import { truthLayer } from './truth/layer'
 import { hydrateSettingsFromServer } from './settings'
-import type { ServerMessage, DangerRule } from './protocol'
-import { apiFetch } from './auth'
+import type { ClientMessage, ServerMessage, DangerRule } from './protocol'
+import { apiFetch, setTauriUserAvatar } from './auth'
 
 const SESSION_KEY = 'kissa.session'
 const OLD_SESSION_KEY = 'liminal.session'
@@ -116,20 +120,35 @@ export function setCompletionHandler(
   onCompletion = h
 }
 
-export const net = new WsClient(
-  (msg) => routeMessage(msg),
-  (status) => useStore.getState().setConnStatus(status),
-  // 连接建立:立即 attach(有上次会话 id 则尝试续接)
-  () => {
-    const saved = loadSessionId()
-    net.send({
-      type: 'attach',
-      sessionId: saved,
-      lastSeq: saved ? lastSeq : 0,
-      wantRaw: saved ? !resumedOnce && !truthLayer.hasContent : false,
-    })
+const isTauriEnv = typeof window !== 'undefined' && isTauri()
+export const transport: ITransport = isTauriEnv ? new TauriTransport() : new WebSocketTransport()
+
+export const net = {
+  connect(): void {
+    transport.connect(
+      (msg) => routeMessage(msg),
+      (status) => useStore.getState().setConnStatus(status),
+      () => {
+        const saved = loadSessionId()
+        transport.send({
+          type: 'attach',
+          sessionId: saved,
+          lastSeq: saved ? lastSeq : 0,
+          wantRaw: saved ? !resumedOnce && !truthLayer.hasContent : false,
+        })
+      },
+    )
   },
-)
+  send(msg: ClientMessage): void {
+    transport.send(msg)
+  },
+  restart(): void {
+    transport.restart()
+  },
+  dispose(): void {
+    transport.dispose()
+  },
+}
 
 export interface SessionInfo {
   id: string
@@ -252,5 +271,16 @@ export function switchSession(id: string | null): void {
 /** 启动时从服务端取设置与危险规则 */
 export async function hydrateFromServer(): Promise<void> {
   void loadDangerRules()
+  if (typeof window !== 'undefined' && isTauri()) {
+    try {
+      const res = await apiFetch('/api/user-avatar')
+      if (res.ok) {
+        const text = await res.text()
+        setTauriUserAvatar(text)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   await hydrateSettingsFromServer()
 }

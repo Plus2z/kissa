@@ -7,9 +7,10 @@
 **将原生终端交互重塑为丝滑优雅的会话流**  
 *以真实终端状态为事实来源（Source of Truth），聊天气泡只是增强视图*
 
-[![Version](https://img.shields.io/badge/version-0.2.1-blue.svg?style=flat-square)](./package.json)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg?style=flat-square)](./package.json)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(AppImage%20%7C%20RPM)-orange.svg?style=flat-square)](https://github.com/Plus2z/kissa)
-[![Electron](https://img.shields.io/badge/Electron-33.4.11-47848F.svg?style=flat-square&logo=electron)](https://www.electronjs.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-v2-FFC131.svg?style=flat-square&logo=tauri)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-1.80+-DEA584.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB.svg?style=flat-square&logo=react)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](./LICENSE)
@@ -95,13 +96,13 @@ Kissa 在 `desktop/release/` 目录提供了适用于现代 Linux 系统的发�
 适用于所有主流 Linux 发行版（Ubuntu、Debian、Fedora、Arch、Manjaro 等）：
 ```bash
 # 赋予可执行权限并直接运行
-chmod +x Kissa-0.2.1.x86_64.AppImage
-./Kissa-0.2.1.x86_64.AppImage
+chmod +x kissa-0.3.0.x86_64.AppImage
+./kissa-0.3.0.x86_64.AppImage
 ```
 
 #### 📦 RPM 安装包（Fedora / Nobara / RHEL / openSUSE）
 ```bash
-sudo dnf install ./Kissa-0.2.1.x86_64.rpm
+sudo dnf install ./kissa-0.3.0.x86_64.rpm
 # 安装后可从系统应用程序菜单直接启动，或在终端输入 kissa 运行
 ```
 

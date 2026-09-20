@@ -5,15 +5,67 @@
  */
 
 import WebSocket from 'ws'
-import { parseSshTarget } from '../server/dist/ssh.js'
-import { Osc133Annotator } from '../server/dist/osc133.js'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 
 const URL = process.env.WS_URL ?? 'ws://127.0.0.1:7788/ws'
 const AUTH_TOKEN = process.env.KISSA_AUTH_TOKEN ?? process.env.LIMINAL_AUTH_TOKEN ?? ''
 const WS_OPTIONS = AUTH_TOKEN ? { headers: { 'x-kissa-token': AUTH_TOKEN, 'x-liminal-token': AUTH_TOKEN } } : undefined
 const API_BASE = (process.env.API_URL ?? URL).replace(/^ws/, 'http').replace(/\/ws(?:\?.*)?$/, '')
-const ws = new WebSocket(URL, WS_OPTIONS)
-ws.binaryType = 'nodebuffer'
+
+let serverProcess = null
+
+async function isServerAlive(apiBase) {
+  try {
+    const res = await fetch(`${apiBase}/api/settings`, { method: 'GET', signal: AbortSignal.timeout(1000) })
+    return res.status >= 200 && res.status < 500
+  } catch {
+    return false
+  }
+}
+
+async function ensureServer(apiBase) {
+  if (await isServerAlive(apiBase)) {
+    return
+  }
+  const binary = './target/debug/kissa-server'
+  const isBinary = existsSync(binary)
+  const cmd = isBinary ? binary : 'cargo'
+  const args = isBinary ? [] : ['run', '-p', 'kissa-server']
+
+  serverProcess = spawn(cmd, args, {
+    stdio: 'ignore',
+    detached: true,
+  })
+
+  const start = Date.now()
+  while (Date.now() - start < 10000) {
+    if (await isServerAlive(apiBase)) {
+      return
+    }
+    await sleep(150)
+  }
+  throw new Error('Failed to start kissa-server within 10s')
+}
+
+function cleanupServer() {
+  if (serverProcess) {
+    try {
+      process.kill(-serverProcess.pid, 'SIGTERM')
+    } catch {
+      try {
+        serverProcess.kill('SIGTERM')
+      } catch {}
+    }
+    serverProcess = null
+  }
+}
+
+process.on('exit', cleanupServer)
+process.on('SIGINT', () => { cleanupServer(); process.exit(1); })
+process.on('SIGTERM', () => { cleanupServer(); process.exit(1); })
+
+let ws = null
 
 const events = []
 let rawTotal = 0
@@ -78,17 +130,23 @@ function unauthenticatedWsStatus() {
   })
 }
 
-ws.on('message', (raw) => {
-  const msg = JSON.parse(raw.toString('utf8'))
-  if (msg.type === 'ready') mySessionId = msg.sessionId
-  if (msg.type === 'raw') {
-    rawTotal += Buffer.from(msg.data, 'base64').length
-  } else {
-    events.push(msg)
-  }
-})
+async function start() {
+  await ensureServer(API_BASE)
 
-ws.on('open', async () => {
+  ws = new WebSocket(URL, WS_OPTIONS)
+  ws.binaryType = 'nodebuffer'
+
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString('utf8'))
+    if (msg.type === 'ready') mySessionId = msg.sessionId
+    if (msg.type === 'raw') {
+      rawTotal += Buffer.from(msg.data, 'base64').length
+    } else {
+      events.push(msg)
+    }
+  })
+
+  ws.on('open', async () => {
   try {
     // 新连接先 attach(无历史会话 → 服务端新建)
     ws.send(JSON.stringify({ type: 'attach', sessionId: null, lastSeq: 0, wantRaw: false }))
@@ -113,6 +171,10 @@ ws.on('open', async () => {
     const removed = await api(`/api/sessions/${extraSession.id}`, { method: 'DELETE' })
     check('可关闭独立后台会话', removed.status === 204, String(removed.status))
 
+    const missingApi = await api('/api/nonexistent-test-endpoint')
+    const missingJson = await missingApi.json()
+    check('不存在的 API 路由返回 JSON 格式 404', missingApi.status === 404 && missingJson.error === 'no such route')
+
     // 阶段B:会话重命名(终端名)→ summary 反映
     send({ type: 'rename', sessionId: mySessionId, name: '我的工作台' })
     await sleep(250)
@@ -120,13 +182,8 @@ ws.on('open', async () => {
     const mine = listedR.find((s) => s.id === mySessionId)
     check('会话重命名生效(summary.name)', mine?.name === '我的工作台', JSON.stringify(mine?.name))
 
-    // 阶段B:SSH 目标解析(纯函数单元断言)
-    check('SSH 解析:user@host', parseSshTarget('ssh howard@myserver')?.host === 'myserver' && parseSshTarget('ssh howard@myserver')?.user === 'howard', '')
-    check('SSH 解析:-p 端口与选项跳过', parseSshTarget('ssh -p 2222 -i key.pem root@host')?.port === 2222 && parseSshTarget('ssh -p 2222 -i key.pem root@host')?.host === 'host', '')
-    check('SSH 解析:非 ssh 命令返回 null', parseSshTarget('ls -la') === null, '')
-    check('SSH 解析:远程命令不干扰目标', parseSshTarget('ssh user@host ls -la')?.host === 'host', '')
-
     // 阶段C:SSH 历史 API(记录/列表/删除)
+
     const rec = await api('/api/ssh-hosts', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -162,54 +219,14 @@ ws.on('open', async () => {
       body: JSON.stringify({ user: 'testuser', host: 'localhost', port: 22 }),
     })
 
-    // 阶段C:SSH 对话视图(标注器模拟:远程提示符切分命令/输出,不再全屏锁定)
-    {
-      const evs = []
-      const ann = new Osc133Annotator((ev) => evs.push(ev), () => null)
-      // ssh 命令开始(OSC 133)
-      ann.write('\x1b]133;A;/home\x07\x1b]133;B\x07ssh user@myserver\x1b]133;C\x07')
-      // 密码提示(无换行)→ 静默后应触发 input_request(password)
-      ann.write("user@myserver's password: ")
-      await sleep(900)
-      // 登录横幅(pre 阶段,进本地输出)+ 提示符 + 远程命令(回显与提示符同行)
-      ann.write('\r\nWelcome to Ubuntu 24.04\r\nLast login: Mon\r\n')
-      ann.write('user@myserver:~$ ls\r\n')
-      ann.write('file1  file2\r\n')
-      // 关键:提示符无换行到达 → 应立即收尾 ls(输出+结束),不憋到下一条命令
-      ann.write('user@myserver:~$ ')
-      const lsEnded = evs.some((e) => e.kind === 'command_end' && e.commandId.startsWith('r-'))
-      const lsOut = evs.some(
-        (e) => e.kind === 'output' && e.commandId.startsWith('r-') && e.content.includes('file1  file2'),
-      )
-      check('SSH 对话视图:提示符到达即收尾命令(不憋到下一条)', lsEnded, '')
-      check('SSH 对话视图:命令输出立即发出(file1 file2)', lsOut, '')
-      // 下一条命令(独立气泡)+ ssh 退出
-      ann.write('exit\r\n')
-      ann.write('\x1b]133;D;0\x07')
-      ann.close(0)
-      const remoteStarts = evs.filter((e) => e.kind === 'command_start' && e.commandId.startsWith('r-'))
-      const remoteOuts = evs.filter((e) => e.kind === 'output' && e.commandId.startsWith('r-'))
-      const remoteEnds = evs.filter((e) => e.kind === 'command_end' && e.commandId.startsWith('r-'))
-      const pwReq = evs.find((e) => e.kind === 'input_request')
-      check('SSH 对话视图:密码输入请求(password)',
-        pwReq?.mode === 'password', JSON.stringify(pwReq?.prompt))
-      check('SSH 对话视图:远程命令气泡(ls/exit)',
-        remoteStarts.some((e) => e.text === 'ls') && remoteStarts.some((e) => e.text === 'exit'),
-        JSON.stringify(remoteStarts.map((e) => e.text)))
-      check('SSH 对话视图:远程命令结束事件齐全',
-        remoteEnds.length === remoteStarts.length && remoteEnds.length >= 2, `${remoteEnds.length}/${remoteStarts.length}`)
-      check('SSH 对话视图:不再触发全屏(无 fullscreen active 事件)',
-        !evs.some((e) => e.kind === 'fullscreen' && e.status === 'active'),
-        JSON.stringify(evs.filter((e) => e.kind === 'fullscreen')))
-    }
-
     await waitFor(() => events.some((e) => e.type === 'cwd')) // 初始提示符
+
     await sleep(150)
 
     // 1. 简单同步命令
     send({ type: 'command', text: 'echo hello-liminal', clientMsgId: 'c1' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
-    const s1 = starts().at(-1)
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'echo hello-liminal')?.commandId))
+    const s1 = starts().find((e) => e.text === 'echo hello-liminal')
     const o1 = outputOf(s1.commandId)
     check('命令文本被正确标注', s1.text === 'echo hello-liminal', JSON.stringify(s1.text))
     check('输出内容正确', o1.includes('hello-liminal'), JSON.stringify(o1.trim()))
@@ -217,15 +234,16 @@ ws.on('open', async () => {
 
     // 2. 非零退出码(注意:直接 `exit 3` 会退出整个 shell 会话)
     send({ type: 'command', text: 'bash -c "exit 3"', clientMsgId: 'c2' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
-    check('非零退出码 3', commandEnd(starts().at(-1).commandId).exitCode === 3)
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'bash -c "exit 3"')?.commandId))
+    const s2 = starts().find((e) => e.text === 'bash -c "exit 3"')
+    check('非零退出码 3', commandEnd(s2.commandId).exitCode === 3)
 
     // 3. cwd 变化被追踪
     send({ type: 'command', text: 'cd /tmp', clientMsgId: 'c3' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'cd /tmp')?.commandId))
     send({ type: 'command', text: 'pwd', clientMsgId: 'c4' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
-    const s4 = starts().at(-1)
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'pwd')?.commandId))
+    const s4 = starts().find((e) => e.text === 'pwd')
     check('cwd 标注更新为 /tmp', s4.cwd === '/tmp', JSON.stringify(s4.cwd))
     check('pwd 输出 /tmp', outputOf(s4.commandId).includes('/tmp'))
 
@@ -246,9 +264,10 @@ ws.on('open', async () => {
     send({ type: 'resize', cols: 120, rows: 40 })
     await sleep(300)
     send({ type: 'command', text: 'stty size', clientMsgId: 'c6' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
-    check('resize 生效(stty size = 40 120)', outputOf(starts().at(-1).commandId).trim() === '40 120',
-      JSON.stringify(outputOf(starts().at(-1).commandId).trim()))
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'stty size')?.commandId))
+    const s6 = starts().find((e) => e.text === 'stty size')
+    check('resize 生效(stty size = 40 120)', outputOf(s6.commandId).trim() === '40 120',
+      JSON.stringify(outputOf(s6.commandId).trim()))
 
     // 7. Tab 补全:命令位
     send({ type: 'complete', token: 101, text: 'ech', cursor: 3 })
@@ -259,7 +278,7 @@ ws.on('open', async () => {
 
     // 8. Tab 补全:参数位(文件,跟随会话 cwd=/tmp)
     send({ type: 'command', text: 'cd /usr', clientMsgId: 'c7' })
-    await waitFor(() => commandEnd(starts().at(-1)?.commandId))
+    await waitFor(() => commandEnd(starts().find((e) => e.text === 'cd /usr')?.commandId))
     await sleep(200)
     send({ type: 'complete', token: 102, text: 'ls /usr/lo', cursor: 9 })
     await waitFor(() => events.some((e) => e.type === 'completion' && e.token === 102))
@@ -289,7 +308,7 @@ ws.on('open', async () => {
       c105.mode === 'command' && c105.items.includes('echo'), JSON.stringify(c105.items.slice(0, 5)))
 
     // 10. 全屏程序:less 进入备用屏 → 发 q 退出
-    send({ type: 'command', text: 'less /etc/hostname', clientMsgId: 'c10' })
+    send({ type: 'command', text: 'less -+F /etc/hostname', clientMsgId: 'c10' })
     await waitFor(() => events.some((e) => e.type === 'fullscreen' && e.status === 'active'))
     check('检测到进入全屏(less)', true)
     await sleep(400)
@@ -297,6 +316,7 @@ ws.on('open', async () => {
     await waitFor(() => events.some((e) => e.type === 'fullscreen' && e.status === 'exited'), 10000)
     await waitFor(() => commandEnd(starts().find((e) => e.text.startsWith('less'))?.commandId), 10000)
     check('全屏退出且命令结束', true)
+    await sleep(300)
 
     // 11. 密码输入请求(read -s -p)
     send({ type: 'command', text: 'read -s -p "Password: " x; echo got=$x', clientMsgId: 'c11' })
@@ -336,10 +356,11 @@ ws.on('open', async () => {
     // 15. TUI 名单识别 + sudo 前缀穿透(top 批处理模式)
     send({ type: 'command', text: 'sudo -n top -bn1 2>/dev/null || top -bn1', clientMsgId: 'c15' })
     await waitFor(() => commandEnd(starts().find((e) => e.text.includes('top'))?.commandId), 15000)
-    const fsActs2 = events.filter((e) => e.type === 'fullscreen')
-    const lastEnter = fsActs2.map((e) => e.status).lastIndexOf('active')
-    const lastExit = fsActs2.map((e) => e.status).lastIndexOf('exited')
-    check('top(含 sudo 前缀穿透)触发全屏态', lastEnter > -1 && lastExit > lastEnter, '')
+    const cmd15 = starts().find((e) => e.text.includes('top'))
+    const fsActs2 = events.filter((e) => e.type === 'fullscreen' && e.commandId === cmd15?.commandId)
+    check('top(含 sudo 前缀穿透)触发全屏态',
+      fsActs2.some((e) => e.status === 'active') && fsActs2.some((e) => e.status === 'exited'),
+      JSON.stringify(fsActs2))
 
     // 16. agy(Antigravity,启动期备用屏抖动的内联 TUI)名单锁定
     send({ type: 'command', text: 'agy --version', clientMsgId: 'c16' })
@@ -425,15 +446,26 @@ ws.on('open', async () => {
     ws.close()
     const failed = results.filter((r) => !r.ok)
     console.log(failed.length === 0 ? '\n全部通过 🎉' : `\n${failed.length} 项失败`)
+    cleanupServer()
     process.exit(failed.length === 0 ? 0 : 1)
   } catch (err) {
-    console.error('测试异常:', err.message)
+    console.error('测试异常:', err.message, err.stack)
+    console.error('最后 10 个事件:', JSON.stringify(events.slice(-10), null, 2))
     ws.close()
+    cleanupServer()
     process.exit(1)
   }
-})
+  })
 
-ws.on('error', (err) => {
-  console.error('连接失败(服务是否已启动?):', err.message)
+  ws.on('error', (err) => {
+    console.error('连接失败(服务是否已启动?):', err.message)
+    cleanupServer()
+    process.exit(1)
+  })
+}
+
+start().catch((err) => {
+  console.error('启动测试异常:', err)
+  cleanupServer()
   process.exit(1)
 })

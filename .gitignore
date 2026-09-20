@@ -13,3 +13,7 @@ desktop/release/
 .npm-cache/
 .gui-test/
 .test-home/
+
+# Rust build target
+target/
+

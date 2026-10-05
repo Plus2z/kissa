@@ -90,18 +90,18 @@
 
 ### Method 1: Ready-to-Use Linux Packages (Recommended)
 
-Pre-built binaries are available under `desktop/release/`:
+Pre-built binaries are available on [GitHub Releases](https://github.com/Plus2z/kissa/releases):
 
 #### 🚀 AppImage (Portable, Universal Linux)
 Works on virtually any modern Linux distribution (Ubuntu, Debian, Fedora, Arch, Manjaro, etc.):
 ```bash
-chmod +x kissa-0.3.0.x86_64.AppImage
-./kissa-0.3.0.x86_64.AppImage
+chmod +x kissa_0.3.0_amd64.AppImage
+./kissa_0.3.0_amd64.AppImage
 ```
 
 #### 📦 RPM Package (Fedora / Nobara / RHEL / openSUSE)
 ```bash
-sudo dnf install ./kissa-0.3.0.x86_64.rpm
+sudo dnf install ./kissa-0.3.0-1.x86_64.rpm
 # Launch directly from your application launcher or run `kissa` from the terminal
 ```
 
@@ -110,8 +110,9 @@ sudo dnf install ./kissa-0.3.0.x86_64.rpm
 ### Method 2: Building from Source
 
 #### Prerequisites
-- **Node.js**: >= 18.0.0
-- **Python 3**: Pre-installed on most systems (used for the lightweight PTY bridge)
+- **Rust**: >= 1.80 (`cargo` build toolchain)
+- **Node.js**: >= 18.0.0 (`npm`)
+- **System Libraries**: `webkit2gtk-4.1` (pre-installed on most modern Linux distributions)
 - **Bash**: Default system shell
 
 #### 1. Clone and Install Dependencies
@@ -123,30 +124,25 @@ npm install
 
 #### 2. Start Desktop Client
 ```bash
-npm run desktop
+# Option A: Standalone Instant Mode (embedded offline assets, zero local ports)
+npm run start:tauri
+
+# Option B: Frontend Hot-Reload Development Mode (with Vite HMR)
+npm run dev:tauri
 ```
-> **Note**: The desktop shell runs on Electron. The main process spawns Fastify on a randomized local port and does not require a system-wide Node.js installation once packaged.
 
-#### 3. Start Web Version
+#### 3. Start Headless Server (Remote / Web Terminal)
 ```bash
-# Production build and serve (default at http://127.0.0.1:7788)
-npm run build
-npm start
-
-# Or start with Vite hot-reload development mode
-npm run dev
+# Start lightweight Axum server (default at http://127.0.0.1:7788)
+cargo run -p kissa-server
 ```
 
 #### 4. Packaging RPM & AppImage
 ```bash
 # Package both RPM and AppImage
-npm run dist
-
-# Package individual targets
-npm run dist:rpm
-npm run dist:appimage
+npm run bundle:tauri
 ```
-Artifacts will be placed in the `desktop/release/` directory.
+Artifacts will be placed in the `target/release/bundle/` directory.
 
 ---
 
@@ -156,11 +152,10 @@ Kissa implements a decoupled, sideband streaming architecture:
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Kissa Desktop (Electron)                 │
-│      Main process manages window lifecycle and spawns       │
-│           a secure local daemon on a dynamic port           │
+│                  Kissa Desktop (Tauri v2)                   │
+│    Native WebKitGTK rendering, single-process, zero TCP     │
 └──────────────────────────────┬──────────────────────────────┘
-                               │
+                               │ (Tauri IPC Binary Channel)
 ┌──────────────────────────────▼──────────────────────────────┐
 │                    Web UI (React 18 + Zustand)              │
 │  ┌─────────────────────────────┐  ┌───────────────────────┐ │
@@ -170,14 +165,14 @@ Kissa implements a decoupled, sideband streaming architecture:
 │  │  - Structured Views (Diff)  │  │  - Headless State Mach│ │
 │  └──────────────▲──────────────┘  └───────────▲───────────┘ │
 └─────────────────┼─────────────────────────────┼─────────────┘
-                  │ Structured Events            │ Raw Stream (Base64)
+                  │ Structured Events            │ Raw Stream
 ┌─────────────────┴─────────────────────────────┴─────────────┐
-│                  Kissa Server (Fastify + WS)                │
+│                    Kissa Core (Rust Native)                 │
 │  ┌─────────────────────────────┐  ┌───────────────────────┐ │
-│  │     OSC 133 Streaming Parse │  │      PTY Sessions     │ │
-│  │  - Command Boundary (A/B/C) │  │  - Python PTY Bridge  │ │
-│  │  - Sentinel SSH Engine      │  │  - Keep-Alive (30min) │ │
-│  │  - Fullscreen TUI Detection │  │  - Danger Rule Guard  │ │
+│  │     OSC 133 Tokio Actor     │  │  PTY Process Manager  │ │
+│  │  - Command Boundary (A/B/C) │  │  - portable-pty+killpg│ │
+│  │  - Sentinel SSH Engine      │  │  - Cascade PID Reaper │ │
+│  │  - Streaming UTF-8 Decoder  │  │  - Prefix-Aware Compl │ │
 │  └─────────────────────────────┘  └───────────────────────┘ │
 └──────────────────────────────┬──────────────────────────────┘
                                │
@@ -215,16 +210,16 @@ Kissa implements a decoupled, sideband streaming architecture:
 ## ⚙️ Advanced Configuration & Security
 
 ### 1. Authentication Token
-When deploying the Web version on a local network or remote server, setting an authentication token is strongly recommended:
+When deploying the headless service on a local network or remote server, setting an authentication token is strongly recommended:
 ```bash
-KISSA_AUTH_TOKEN='YourSecureRandomToken' npm start
+KISSA_AUTH_TOKEN='YourSecureRandomToken' cargo run -p kissa-server
 ```
-Access the client with the token query parameter: `http://<ip>:7788/?token=YourSecureRandomToken`. Unauthorized requests will be rejected.
+Access the client with the token query parameter: `http://<ip>:7788/?token=YourSecureRandomToken`. Unauthorized requests will be rejected with constant-time comparison.
 
 ### 2. Bubblewrap Sandbox
 On Linux systems with `bwrap` installed, enable lightweight user-namespace isolation:
 ```bash
-KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" npm start
+KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" cargo run -p kissa-server
 ```
 This isolates network access, mounts the host root as read-only, and restricts write operations strictly to the designated workspace and session temporary directory.
 
@@ -232,13 +227,13 @@ This isolates network access, mounts the host root as read-only, and restricts w
 
 ## 🛠️ Tech Stack
 
-- **Desktop Shell**: [Electron 33](https://www.electronjs.org/)
-- **Frontend**: [React 18](https://react.dev/) + [TypeScript](https://www.typescriptlang.org/) + [Tailwind CSS](https://tailwindcss.com/)
-- **State Management**: [Zustand](https://github.com/pmndrs/zustand)
+- **Desktop Shell**: [Tauri v2](https://tauri.app/) (Native WebKitGTK engine, **4.6 MB** tiny footprint, cold start **< 150ms**)
+- **Core Engine**: [Rust](https://www.rust-lang.org/) (`kissa-core`) + [portable-pty](https://github.com/wez/wezterm/tree/main/pty) + [Tokio](https://tokio.rs/) (Actor concurrency state machine)
+- **Frontend**: [React 18](https://react.dev/) + [TypeScript 5.7](https://www.typescriptlang.org/) + [Tailwind CSS v4](https://tailwindcss.com/)
+- **State Management**: [Zustand 5](https://github.com/pmndrs/zustand)
 - **Virtualization**: [React Virtuoso](https://virtuoso.dev/)
 - **Terminal Core**: [@xterm/xterm](https://xtermjs.org/) + [@xterm/headless](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
-- **Backend Service**: [Fastify 5](https://fastify.dev/) + [@fastify/websocket](https://github.com/fastify/fastify-websocket)
-- **PTY Bridge**: Python 3 Native `pty` + `termios` layer
+- **Headless Server**: [Axum](https://github.com/tokio-rs/axum) (`kissa-server`) + WebSocket
 
 ---
 
@@ -247,10 +242,14 @@ This isolates network access, mounts the host root as read-only, and restricts w
 Contributions, issues, and feature requests are welcome!
 
 ```bash
-# Run test suites
-npm run test:ssh   # Test SSH and nested shell state machine
-npm run test:ws    # Test WebSocket protocol end-to-end
-```
+# Run all tests (36 Rust native unit tests + 23 E2E protocol tests)
+npm test
+
+# Run frontend TypeScript type checking
+npm run typecheck
+
+# Run Rust linter
+cargo clippy --workspace -- -D warnings
 
 ---
 

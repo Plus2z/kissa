@@ -90,19 +90,19 @@
 
 ### 方式 1：下载开箱即用的 Linux 发行包（推荐）
 
-Kissa 在 `desktop/release/` 目录提供了适用于现代 Linux 系统的发行包：
+Kissa 在 [GitHub Releases](https://github.com/Plus2z/kissa/releases) 提供了适用于现代 Linux 系统的发行包：
 
 #### 🚀 AppImage（免安装便携版）
 适用于所有主流 Linux 发行版（Ubuntu、Debian、Fedora、Arch、Manjaro 等）：
 ```bash
 # 赋予可执行权限并直接运行
-chmod +x kissa-0.3.0.x86_64.AppImage
-./kissa-0.3.0.x86_64.AppImage
+chmod +x kissa_0.3.0_amd64.AppImage
+./kissa_0.3.0_amd64.AppImage
 ```
 
 #### 📦 RPM 安装包（Fedora / Nobara / RHEL / openSUSE）
 ```bash
-sudo dnf install ./kissa-0.3.0.x86_64.rpm
+sudo dnf install ./kissa-0.3.0-1.x86_64.rpm
 # 安装后可从系统应用程序菜单直接启动，或在终端输入 kissa 运行
 ```
 
@@ -111,9 +111,10 @@ sudo dnf install ./kissa-0.3.0.x86_64.rpm
 ### 方式 2：从源码构建运行
 
 #### 环境要求
-- **Node.js**: >= 18.0.0
-- **Python 3**: 系统自带（用于跨平台轻量 PTY 桥接）
-- **Bash**: Linux / macOS 默认终端 Shell
+- **Rust**: >= 1.80 (`cargo` 编译工具链)
+- **Node.js**: >= 18.0.0 (`npm`)
+- **系统库**: `webkit2gtk-4.1`（现代主流 Linux 发行版均已预装）
+- **Bash**: 系统的默认终端 Shell
 
 #### 1. 安装依赖
 ```bash
@@ -124,30 +125,25 @@ npm install
 
 #### 2. 启动桌面客户端
 ```bash
-npm run desktop
+# 方式 A：独立秒开模式（零端口占用、离线内嵌运行）
+npm run start:tauri
+
+# 方式 B：前端热重载开发模式（带 Vite HMR 实时预览）
+npm run dev:tauri
 ```
-> **提示**：桌面端基于 Electron，主进程会在内部随机分配本地安全端口启动 Fastify 核心，完全不依赖外部系统 Node 环境。
 
-#### 3. 启动 Web 版
+#### 3. 启动无头服务版（远程访问 / 网页终端）
 ```bash
-# 生产构建并启动（默认访问 http://127.0.0.1:7788）
-npm run build
-npm start
-
-# 或启动前端热重载开发模式（Vite: 5173 -> 代理后端: 7788）
-npm run dev
+# 启动轻量 Axum 服务（默认访问 http://127.0.0.1:7788）
+cargo run -p kissa-server
 ```
 
 #### 4. 自行打包 RPM 与 AppImage
 ```bash
 # 同时打包 RPM 和 AppImage
-npm run dist
-
-# 仅打包 RPM 或 AppImage
-npm run dist:rpm
-npm run dist:appimage
+npm run bundle:tauri
 ```
-构建产物将保存在 `desktop/release/` 目录下。
+构建产物将保存在 `target/release/bundle/` 目录下。
 
 ---
 
@@ -157,10 +153,10 @@ Kissa 采用清晰的分层与旁路解耦架构：
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Kissa Desktop (Electron)                 │
-│    主进程管理窗口生命周期，并在随机端口守护拉起轻量服务子进程          │
+│                  Kissa Desktop (Tauri v2)                   │
+│    本地原生 WebKitGTK 渲染，单进程高效运行，零网络端口开销    │
 └──────────────────────────────┬──────────────────────────────┘
-                               │
+                               │ (Tauri IPC 二进制 Channel)
 ┌──────────────────────────────▼──────────────────────────────┐
 │                    Web UI (React 18 + Zustand)              │
 │  ┌─────────────────────────────┐  ┌───────────────────────┐ │
@@ -170,14 +166,14 @@ Kissa 采用清晰的分层与旁路解耦架构：
 │  │  - 结构化渲染 (Diff / JSON)  │  │  - 常驻无头状态机     │ │
 │  └──────────────▲──────────────┘  └───────────▲───────────┘ │
 └─────────────────┼─────────────────────────────┼─────────────┘
-                  │ 结构化事件 (Events)          │ 原始字节流 (Raw Base64)
+                  │ 结构化事件 (Events)          │ 原始字节流 (Raw)
 ┌─────────────────┴─────────────────────────────┴─────────────┐
-│                  Kissa Server (Fastify + WS)                │
+│                     Kissa Core (Rust 原生库)                │
 │  ┌─────────────────────────────┐  ┌───────────────────────┐ │
-│  │     OSC 133 流式标注器      │  │      PTY 核心会话     │ │
-│  │  - 命令边界解析 (A/B/C/D)    │  │  - Python PTY 桥接    │ │
-│  │  - 哨兵注入与 SSH 状态机    │  │  - 会话保活 (30min)   │ │
-│  │  - 全屏/TUI 程序自动探测    │  │  - 高危指令拦截引擎   │ │
+│  │    OSC 133 Tokio Actor 标注 │  │     PTY 进程组管理器  │ │
+│  │  - 命令边界解析 (A/B/C/D)    │  │  - portable-pty+killpg│ │
+│  │  - 哨兵注入与三级降级状态机 │  │  - 零孤儿进程级联回收 │ │
+│  │  - 流式多字节 UTF-8 容错解码 │  │  - 智能前缀穿透 Tab补全│ │
 │  └─────────────────────────────┘  └───────────────────────┘ │
 └──────────────────────────────┬──────────────────────────────┘
                                │
@@ -215,17 +211,17 @@ Kissa 采用清晰的分层与旁路解耦架构：
 ## ⚙️ 高级配置与安全
 
 ### 1. 访问令牌鉴权 (Auth Token)
-若将 Web 版本部署在远程局域网或服务器上，强烈建议配置安全令牌：
+若将无头服务部署在远程局域网或服务器上，建议配置安全令牌：
 ```bash
 # 启动时注入自定义访问令牌
-KISSA_AUTH_TOKEN='YourSecureRandomToken' npm start
+KISSA_AUTH_TOKEN='YourSecureRandomToken' cargo run -p kissa-server
 ```
-此时 Web 端访问地址需携带令牌：`http://ip:7788/?token=YourSecureRandomToken`，未授权访问将被阻断。
+此时 Web 端访问地址需携带令牌：`http://ip:7788/?token=YourSecureRandomToken`，未授权访问将被恒定时间拦截阻断。
 
 ### 2. Bubblewrap 隔离沙箱 (Sandbox)
 在 Linux 环境下，可以通过 `bwrap` 启用轻量进程沙箱：
 ```bash
-KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" npm start
+KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" cargo run -p kissa-server
 ```
 该模式会隔离网络连接，将宿主文件系统设为只读，仅允许会话在指定的 `$PWD` 及临时目录内操作。
 
@@ -233,13 +229,13 @@ KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" npm start
 
 ## 🛠️ 技术栈
 
-- **桌面外壳**：[Electron 33](https://www.electronjs.org/)
-- **前端视图**：[React 18](https://react.dev/) + [TypeScript](https://www.typescriptlang.org/) + [Tailwind CSS](https://tailwindcss.com/)
-- **状态管理**：[Zustand](https://github.com/pmndrs/zustand)
+- **桌面外壳**：[Tauri v2](https://tauri.app/)（原生 WebKitGTK 驱动，**4.6 MB** 极小体积，冷启动 **< 150ms**）
+- **核心底层**：[Rust](https://www.rust-lang.org/) (`kissa-core`) + [portable-pty](https://github.com/wez/wezterm/tree/main/pty) + [Tokio](https://tokio.rs/)（Actor 并发状态机）
+- **前端视图**：[React 18](https://react.dev/) + [TypeScript 5.7](https://www.typescriptlang.org/) + [Tailwind CSS v4](https://tailwindcss.com/)
+- **状态管理**：[Zustand 5](https://github.com/pmndrs/zustand)
 - **虚拟滚动**：[React Virtuoso](https://virtuoso.dev/)
 - **终端仿真**：[@xterm/xterm](https://xtermjs.org/) + [@xterm/headless](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
-- **服务端**：[Fastify 5](https://fastify.dev/) + [@fastify/websocket](https://github.com/fastify/fastify-websocket)
-- **PTY 桥接**：Python 3 原生 `pty` + `termios` 桥接层
+- **无头服务**：[Axum](https://github.com/tokio-rs/axum) (`kissa-server`) + WebSocket
 
 ---
 
@@ -248,10 +244,14 @@ KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" npm start
 欢迎提交 Issue 与 Pull Request！
 
 ```bash
-# 运行单元与端到端测试套件
-npm run test:ssh   # 运行 SSH 与嵌套 Shell 状态机测试
-npm run test:ws    # 运行 WebSocket 管道端到端测试
-```
+# 运行全部测试（36项 Rust 原生单测 + 23项 E2E 协议回归测试）
+npm test
+
+# 运行前端静态类型检查
+npm run typecheck
+
+# 运行 Rust 规范检查
+cargo clippy --workspace -- -D warnings
 
 ---
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./desktop/icons/icon-128.png" alt="Kissa Logo" width="100" />
+<img src="./docs/assets/icon-128.png" alt="Kissa Logo" width="100" />
 
 # Kissa (Terminal-Chat)
 
@@ -48,7 +48,7 @@
 - **Status & Exit Codes**: Live pulsating indicators during execution, green success badges, and clear red indicators for non-zero exit codes with millisecond-precision timing.
 
 ### 🛡️ Resilient Dual-Layer Architecture (Truth Layer)
-- **Persistent Headless Terminal**: Powered by `@xterm/headless` continuously parsing the full byte stream and maintaining a 4MB rolling replay buffer.
+- **Persistent Replay Buffer**: Continuously captures the full raw PTY byte stream in a 4MB rolling replay buffer.
 - **Instant Terminal Fallback**: Switch to a fully functional xterm.js view at any time from the top bar or context menu, featuring direct PTY keyboard interaction, dynamic window resizing (TIOCSWINSZ), and complete historical replay.
 
 ### 🖥️ Full-Screen & TUI Program Awareness
@@ -232,7 +232,7 @@ This isolates network access, mounts the host root as read-only, and restricts w
 - **Frontend**: [React 18](https://react.dev/) + [TypeScript 5.7](https://www.typescriptlang.org/) + [Tailwind CSS v4](https://tailwindcss.com/)
 - **State Management**: [Zustand 5](https://github.com/pmndrs/zustand)
 - **Virtualization**: [React Virtuoso](https://virtuoso.dev/)
-- **Terminal Core**: [@xterm/xterm](https://xtermjs.org/) + [@xterm/headless](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
+- **Terminal Core**: [@xterm/xterm](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
 - **Headless Server**: [Axum](https://github.com/tokio-rs/axum) (`kissa-server`) + WebSocket
 
 ---
@@ -250,6 +250,7 @@ npm run typecheck
 
 # Run Rust linter
 cargo clippy --workspace -- -D warnings
+```
 
 ---
 

@@ -11,6 +11,7 @@ import { AnsiText } from '../ansi'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 
 import { PagerBubble } from './PagerBubble'
+import { copyToClipboard } from './clipboard'
 
 function fmtDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
@@ -140,7 +141,7 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
   const failed = msg.status === 'failed'
 
   const copy = async () => {
-    await navigator.clipboard.writeText(stripAnsiText(msg.content ?? ''))
+    await copyToClipboard(stripAnsiText(msg.content ?? ''))
   }
 
   const menuItems: ContextMenuItem[] = [

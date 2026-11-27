@@ -4,6 +4,8 @@
  */
 
 import { useState } from 'react'
+import { useSettings } from '../settings'
+import { t } from '../i18n'
 
 /* ---- Diff ---- */
 
@@ -36,6 +38,8 @@ const LINE_MARK: Record<DiffLine['type'], string> = {
 }
 
 export function DiffView({ data }: { data: DiffData }) {
+  const language = useSettings((s) => s.language)
+  const tr = t(language)
   return (
     <div className="divide-y divide-line/50">
       {data.files.map((f) => (
@@ -52,7 +56,7 @@ export function DiffView({ data }: { data: DiffData }) {
             </span>
           </div>
           {f.isBinary ? (
-            <div className="px-3.5 pb-2 text-[11px] text-ink-2">二进制文件</div>
+            <div className="px-3.5 pb-2 text-[11px] text-ink-2">{tr.binaryFile}</div>
           ) : (
             f.hunks.map((h, i) => (
               <div key={i}>

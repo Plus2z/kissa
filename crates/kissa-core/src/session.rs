@@ -6,7 +6,7 @@ use crate::completion::compute_completions;
 use crate::protocol::{ServerMessage, SshTarget};
 use crate::pty::PtySession;
 use crate::sandbox::{sandbox_command, sandbox_mode_from_env, SandboxMode};
-use crate::ssh::{build_ssh_command, parse_ssh_target};
+use crate::ssh::{build_ssh_command, parse_ssh_target, validate_ssh_target};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -49,6 +49,7 @@ struct InnerSession {
     active_ssh_command_id: Option<String>,
     pending_ssh_command: Option<String>,
     pending_command_text: Option<String>,
+    prompt_ready_seen: bool,
     last_active_at: i64,
     closed: bool,
 }
@@ -92,10 +93,12 @@ impl Session {
         let mut pending_ssh_cmd = None;
         let mut pending_cmd_text = None;
         if let Some(ref target) = ssh_target_opt {
+            validate_ssh_target(target).map_err(|e| anyhow::anyhow!(e))?;
             let cmd = build_ssh_command(target);
             pending_ssh_cmd = Some(cmd.clone());
             pending_cmd_text = Some(cmd);
         }
+        let has_pending_ssh = pending_ssh_cmd.is_some();
 
         let inner = Arc::new(RwLock::new(InnerSession {
             seq: 0,
@@ -109,6 +112,7 @@ impl Session {
             active_ssh_command_id: None,
             pending_ssh_command: pending_ssh_cmd,
             pending_command_text: pending_cmd_text,
+            prompt_ready_seen: false,
             last_active_at: created_at,
             closed: false,
         }));
@@ -124,14 +128,15 @@ impl Session {
                 Self::handle_annotator_event(&inner_for_annotator, &pty_ref_for_annotator, ev);
             },
             move || {
-                let mut in_lock = inner_for_fallback.write().unwrap();
+                let mut in_lock = inner_for_fallback
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
                 in_lock.pending_command_text.take()
             },
         );
 
         let inner_for_data = Arc::clone(&inner);
         let annotator_for_data = annotator.clone();
-        let pty_ref_data = Arc::clone(&pty_ref);
 
         let on_dispose_arc = Arc::new(on_dispose);
         let on_dispose_exit = Arc::clone(&on_dispose_arc);
@@ -174,8 +179,8 @@ impl Session {
             80,
             24,
             move |bytes| {
-                let pending_ssh = {
-                    let mut in_lock = inner_for_data.write().unwrap();
+                {
+                    let mut in_lock = inner_for_data.write().unwrap_or_else(|e| e.into_inner());
                     in_lock.raw_ring.push_back(bytes.clone());
                     in_lock.raw_bytes += bytes.len();
                     while in_lock.raw_bytes > RAW_LIMIT && in_lock.raw_ring.len() > 1 {
@@ -183,28 +188,19 @@ impl Session {
                             in_lock.raw_bytes -= popped.len();
                         }
                     }
-                    in_lock.pending_ssh_command.take()
-                };
-
-                if let Some(cmd) = pending_ssh {
-                    if let Ok(guard) = pty_ref_data.lock() {
-                        if let Some(p) = guard.as_ref() {
-                            let _ = p.write(format!("{}\r", cmd).as_bytes());
-                        }
-                    }
                 }
 
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 Self::send_internal(&inner_for_data, ServerMessage::Raw { data: b64, seq: None });
 
-                let mut buf = utf8_buf_data.lock().unwrap();
+                let mut buf = utf8_buf_data.lock().unwrap_or_else(|e| e.into_inner());
                 process_utf8_chunk(&mut buf, &bytes, |text| {
                     annotator_for_data.write(text);
                 });
             },
             move |exit_code| {
                 {
-                    let mut buf = utf8_buf_exit.lock().unwrap();
+                    let mut buf = utf8_buf_exit.lock().unwrap_or_else(|e| e.into_inner());
                     if !buf.is_empty() {
                         let text = String::from_utf8_lossy(&buf);
                         annotator_for_exit.write(&text);
@@ -219,7 +215,31 @@ impl Session {
         )?;
 
         let pty_arc = Arc::new(pty);
-        *pty_ref.lock().unwrap() = Some(Arc::clone(&pty_arc));
+        *pty_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&pty_arc));
+
+        if has_pending_ssh {
+            let already_ready = inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .prompt_ready_seen;
+            if already_ready {
+                Self::try_inject_pending_ssh(&inner, &pty_ref);
+            } else {
+                let inner_fallback = Arc::clone(&inner);
+                let pty_ref_fallback = Arc::clone(&pty_ref);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Self::try_inject_pending_ssh(&inner_fallback, &pty_ref_fallback);
+                    });
+                } else {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        Self::try_inject_pending_ssh(&inner_fallback, &pty_ref_fallback);
+                    });
+                }
+            }
+        }
 
         Ok(Self {
             id,
@@ -235,8 +255,28 @@ impl Session {
 
     }
 
+    fn try_inject_pending_ssh(
+        inner: &Arc<RwLock<InnerSession>>,
+        pty_ref: &Arc<Mutex<Option<Arc<PtySession>>>>,
+    ) {
+        let pty_opt = pty_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(p) = pty_opt else {
+            return;
+        };
+        let pending_ssh = {
+            let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
+            if in_lock.closed {
+                return;
+            }
+            in_lock.pending_ssh_command.take()
+        };
+        if let Some(cmd) = pending_ssh {
+            let _ = p.write(format!("{}\r", cmd).as_bytes());
+        }
+    }
+
     fn send_internal(inner: &Arc<RwLock<InnerSession>>, mut msg: ServerMessage) {
-        let mut in_lock = inner.write().unwrap();
+        let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
         if in_lock.closed {
             return;
         }
@@ -244,6 +284,12 @@ impl Session {
         if !msg.is_raw() {
             in_lock.seq += 1;
             msg.set_seq(in_lock.seq);
+            if let ServerMessage::Output { ref command_id, .. } = msg {
+                let target_id = command_id.as_str();
+                in_lock.history.retain(|m| {
+                    !matches!(m, ServerMessage::Output { command_id: cid, .. } if cid == target_id)
+                });
+            }
             in_lock.history.push_back(msg.clone());
             while in_lock.history.len() > HISTORY_LIMIT {
                 in_lock.history.pop_front();
@@ -263,7 +309,7 @@ impl Session {
         match ev {
             AnnotatorEvent::Cwd { cwd } => {
                 {
-                    let mut in_lock = inner.write().unwrap();
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
                     in_lock.cwd = cwd.clone();
                 }
                 Self::send_internal(inner, ServerMessage::Cwd { cwd, seq: None });
@@ -281,7 +327,7 @@ impl Session {
                 );
                 if let Some(target) = parse_ssh_target(&text) {
                     {
-                        let mut in_lock = inner.write().unwrap();
+                        let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
                         in_lock.ssh_target = Some(target.clone());
                         in_lock.active_ssh_command_id = Some(command_id);
                     }
@@ -297,7 +343,7 @@ impl Session {
                     ServerMessage::CommandEnd { command_id: command_id.clone(), exit_code, duration_ms, seq: None },
                 );
                 let should_clear_ssh = {
-                    let mut in_lock = inner.write().unwrap();
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
                     if in_lock.active_ssh_command_id.as_deref() == Some(&command_id) {
                         in_lock.active_ssh_command_id = None;
                         in_lock.ssh_target = None;
@@ -338,17 +384,23 @@ impl Session {
                 );
             }
             AnnotatorEvent::InjectStdin { data } => {
-                if let Ok(guard) = pty_ref.lock() {
-                    if let Some(p) = guard.as_ref() {
-                        let _ = p.write(data.as_bytes());
-                    }
+                let pty_opt = pty_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(p) = pty_opt {
+                    let _ = p.write(data.as_bytes());
                 }
+            }
+            AnnotatorEvent::PromptReady => {
+                {
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
+                    in_lock.prompt_ready_seen = true;
+                }
+                Self::try_inject_pending_ssh(inner, pty_ref);
             }
         }
     }
 
     pub fn summary(&self) -> SessionSummary {
-        let in_lock = self.inner.read().unwrap();
+        let in_lock = self.inner.read().unwrap_or_else(|e| e.into_inner());
         SessionSummary {
             id: self.id.clone(),
             created_at: self.created_at,
@@ -365,7 +417,7 @@ impl Session {
     }
 
     pub fn rename(&self, name: &str) {
-        let mut in_lock = self.inner.write().unwrap();
+        let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
         in_lock.name = name.trim().to_string();
         in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
     }
@@ -376,11 +428,16 @@ impl Session {
         last_seq: u64,
         want_raw: bool,
     ) -> Vec<ServerMessage> {
-        let mut in_lock = self.inner.write().unwrap();
+        let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
         in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
         in_lock.client = Some(sender.clone());
 
-        if let Some(cancel) = self.idle_cancel.lock().unwrap().take() {
+        if let Some(cancel) = self
+            .idle_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = cancel.send(());
         }
 
@@ -400,7 +457,7 @@ impl Session {
     }
 
     pub fn raw_backlog_b64(&self) -> String {
-        let in_lock = self.inner.read().unwrap();
+        let in_lock = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut combined = Vec::with_capacity(in_lock.raw_bytes);
         for chunk in &in_lock.raw_ring {
             combined.extend_from_slice(chunk);
@@ -411,7 +468,7 @@ impl Session {
     pub fn detach(&self, on_timeout_dispose: impl Fn(String) + Send + Sync + 'static) {
         let session_id = self.id.clone();
         {
-            let mut in_lock = self.inner.write().unwrap();
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
             in_lock.client = None;
             if in_lock.closed {
@@ -420,7 +477,7 @@ impl Session {
         }
 
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        *self.idle_cancel.lock().unwrap() = Some(tx);
+        *self.idle_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
         tokio::spawn(async move {
             tokio::select! {
@@ -436,7 +493,7 @@ impl Session {
 
     pub fn write_command(&self, text: &str) {
         {
-            let mut in_lock = self.inner.write().unwrap();
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
             in_lock.pending_command_text = Some(text.to_string());
         }
@@ -446,7 +503,7 @@ impl Session {
 
     pub fn write_stdin(&self, data: &str) {
         {
-            let mut in_lock = self.inner.write().unwrap();
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
         }
         let _ = self.pty.write(data.as_bytes());
@@ -457,7 +514,12 @@ impl Session {
     }
 
     pub fn complete(&self, token: u64, text: String, cursor: usize) {
-        let cwd = self.inner.read().unwrap().cwd.clone();
+        let cwd = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cwd
+            .clone();
         let inner_clone = Arc::clone(&self.inner);
 
         tokio::spawn(async move {
@@ -487,14 +549,19 @@ impl Session {
 
     pub fn dispose(&self) {
         {
-            let mut in_lock = self.inner.write().unwrap();
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if in_lock.closed {
                 return;
             }
             in_lock.closed = true;
             in_lock.client = None;
         }
-        if let Some(cancel) = self.idle_cancel.lock().unwrap().take() {
+        if let Some(cancel) = self
+            .idle_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = cancel.send(());
         }
         self._annotator.close(None);
@@ -586,38 +653,234 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    #[test]
+    fn test_output_history_coalescing() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
+        let inner = Arc::new(RwLock::new(InnerSession {
+            seq: 0,
+            client: Some(tx),
+            history: VecDeque::new(),
+            raw_ring: VecDeque::new(),
+            raw_bytes: 0,
+            cwd: "/tmp".to_string(),
+            name: String::new(),
+            ssh_target: None,
+            active_ssh_command_id: None,
+            pending_ssh_command: None,
+            pending_command_text: None,
+            prompt_ready_seen: false,
+            last_active_at: 0,
+            closed: false,
+        }));
+
+        Session::send_internal(
+            &inner,
+            ServerMessage::CommandStart {
+                command_id: "cmd-1".into(),
+                text: "seq 1 3".into(),
+                cwd: Some("/tmp".into()),
+                started_at: 100,
+                seq: None,
+            },
+        );
+        Session::send_internal(
+            &inner,
+            ServerMessage::Output {
+                command_id: "cmd-1".into(),
+                content: "1\n".into(),
+                seq: None,
+            },
+        );
+        Session::send_internal(
+            &inner,
+            ServerMessage::Output {
+                command_id: "cmd-1".into(),
+                content: "1\n2\n3".into(),
+                seq: None,
+            },
+        );
+        Session::send_internal(
+            &inner,
+            ServerMessage::Output {
+                command_id: "cmd-2".into(),
+                content: "other".into(),
+                seq: None,
+            },
+        );
+        Session::send_internal(
+            &inner,
+            ServerMessage::CommandEnd {
+                command_id: "cmd-1".into(),
+                exit_code: Some(0),
+                duration_ms: 10,
+                seq: None,
+            },
+        );
+
+        let guard = inner.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.seq, 5);
+        assert_eq!(guard.history.len(), 4);
+
+        let seqs: Vec<u64> = guard.history.iter().filter_map(|m| m.seq()).collect();
+        assert_eq!(seqs, vec![1, 3, 4, 5]);
+
+        let cmd1_outputs: Vec<&str> = guard
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                ServerMessage::Output { command_id, content, .. } if command_id == "cmd-1" => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cmd1_outputs, vec!["1\n2\n3"]);
+
+        let mut received_seqs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Some(s) = m.seq() {
+                received_seqs.push(s);
+            }
+        }
+        assert_eq!(received_seqs, vec![1, 2, 3, 4, 5]);
+    }
+
+    async fn wait_for_event<F>(
+        rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+        events: &mut Vec<ServerMessage>,
+        start_idx: usize,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> Option<ServerMessage>
+    where
+        F: FnMut(&ServerMessage) -> bool,
+    {
+        if let Some(existing) = events[start_idx..].iter().find(|m| predicate(m)) {
+            return Some(existing.clone());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Ok(Some(msg)) => {
+                    let matched = predicate(&msg);
+                    events.push(msg.clone());
+                    if matched {
+                        return Some(msg);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_session_commands() {
         let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
         let session = Session::new(None, |_| {}).expect("Create session");
         session.attach(tx, 0, false);
 
-        // Wait for initial ready/cwd
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        session.write_command("echo hello-liminal");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        session.write_command("bash -c \"exit 3\"");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        session.write_command("cd /tmp");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        session.write_command("pwd");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        session.write_command("read -s -p \"Password: \" x");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        session.write_stdin("mysecret\n");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-
         let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            println!("EV: {:?}", msg);
-            events.push(msg);
-        }
+        let timeout = Duration::from_secs(5);
+
+        // Wait for initial Cwd from shell startup
+        assert!(
+            wait_for_event(&mut rx, &mut events, 0, timeout, |m| {
+                matches!(m, ServerMessage::Cwd { .. })
+            })
+            .await
+            .is_some(),
+            "Expected initial Cwd event"
+        );
+
+        // 1. Echo command -> CommandStart + Output + CommandEnd(0)
+        let mark = events.len();
+        session.write_command("echo hello-liminal");
+        let start1 = wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+            matches!(m, ServerMessage::CommandStart { text, .. } if text.contains("echo hello-liminal"))
+        })
+        .await
+        .expect("Expected CommandStart for echo hello-liminal");
+        let cmd1_id = match start1 {
+            ServerMessage::CommandStart { command_id, .. } => command_id,
+            _ => unreachable!(),
+        };
+
+        assert!(
+            wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+                matches!(m, ServerMessage::Output { command_id, content, .. } if command_id.as_str() == cmd1_id.as_str() && content.contains("hello-liminal"))
+            })
+            .await
+            .is_some(),
+            "Expected Output containing hello-liminal"
+        );
+        assert!(
+            wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+                matches!(m, ServerMessage::CommandEnd { command_id, exit_code: Some(0), .. } if command_id.as_str() == cmd1_id.as_str())
+            })
+            .await
+            .is_some(),
+            "Expected CommandEnd with exit_code 0 for echo"
+        );
+
+        // 2. Non-zero exit code -> CommandEnd(exitCode 3)
+        let mark = events.len();
+        session.write_command("bash -c \"exit 3\"");
+        let start2 = wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+            matches!(m, ServerMessage::CommandStart { text, .. } if text.contains("exit 3"))
+        })
+        .await
+        .expect("Expected CommandStart for exit 3");
+        let cmd2_id = match start2 {
+            ServerMessage::CommandStart { command_id, .. } => command_id,
+            _ => unreachable!(),
+        };
+        assert!(
+            wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+                matches!(m, ServerMessage::CommandEnd { command_id, exit_code: Some(3), .. } if command_id.as_str() == cmd2_id.as_str())
+            })
+            .await
+            .is_some(),
+            "Expected CommandEnd with exit_code 3"
+        );
+
+        // 3. Change directory -> Cwd /tmp
+        let mark = events.len();
+        session.write_command("cd /tmp");
+        assert!(
+            wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+                matches!(m, ServerMessage::Cwd { cwd, .. } if cwd == "/tmp" || cwd == "/private/tmp")
+            })
+            .await
+            .is_some(),
+            "Expected Cwd /tmp after cd /tmp"
+        );
+
+        // 4. Password prompt -> InputRequest(password) + response
+        let mark = events.len();
+        session.write_command("read -s -p \"Password: \" x");
+        let req = wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+            matches!(m, ServerMessage::InputRequest { kind, .. } if kind == "password")
+        })
+        .await
+        .expect("Expected InputRequest with kind password");
+        let req_cmd_id = match req {
+            ServerMessage::InputRequest { command_id, .. } => command_id,
+            _ => unreachable!(),
+        };
+
+        session.write_stdin("mysecret\n");
+        assert!(
+            wait_for_event(&mut rx, &mut events, mark, timeout, |m| {
+                matches!(m, ServerMessage::CommandEnd { command_id, .. } if command_id.as_str() == req_cmd_id.as_str())
+            })
+            .await
+            .is_some(),
+            "Expected CommandEnd after answering password prompt"
+        );
 
         session.dispose();
     }

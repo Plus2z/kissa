@@ -8,10 +8,27 @@
 
 import { create } from 'zustand'
 import type { ServerMessage, SshTarget } from './protocol'
-import type { ConnStatus } from './ws'
+import type { ConnStatus } from './transport/types'
 
 /** 超过此行数的输出气泡默认折叠 */
 const COLLAPSE_THRESHOLD = 30
+
+function exceedsCollapseThreshold(content: string): boolean {
+  let newlines = 0
+  let idx = -1
+  while ((idx = content.indexOf('\n', idx + 1)) !== -1) {
+    if (++newlines >= COLLAPSE_THRESHOLD) return true
+  }
+  return false
+}
+
+function appendCommandHistory(history: string[], cmdText: string): string[] {
+  if (!cmdText || !cmdText.trim()) return history
+  if (history.length > 0 && history[history.length - 1] === cmdText) return history
+  const idx = history.indexOf(cmdText)
+  if (idx === -1) return [...history, cmdText]
+  return [...history.slice(0, idx), ...history.slice(idx + 1), cmdText]
+}
 
 export type OutputStatus = 'running' | 'done' | 'failed' | 'ended'
 
@@ -97,6 +114,10 @@ interface AppState {
   boundaryDepth: number
   nestedTargetName: string | null
   messages: ChatMessage[]
+  /** 当前正在运行的命令 ID (增量维护,避免组件订阅整个 messages 数组) */
+  runningCommandId: string | null
+  /** 去重且按执行时间顺序排列的命令历史 */
+  commandHistory: string[]
   /** 全屏程序状态(备用屏缓冲区/程序名单) */
   fullscreen: { active: boolean; commandId: string | null; mode?: 'tui' | 'pager'; program?: string }
   /** 活跃的输入请求 */
@@ -146,6 +167,8 @@ export const useStore = create<AppState>()((set) => ({
   boundaryDepth: 0,
   nestedTargetName: null,
   messages: [],
+  runningCommandId: null,
+  commandHistory: [],
   fullscreen: { active: false, commandId: null },
   inputRequest: null,
 
@@ -187,23 +210,27 @@ export const useStore = create<AppState>()((set) => ({
             : msg.mode === 'sentinel'
             ? '⚡ 哨兵兼容模式'
             : '🛡️ 兼容透传模式 (整段流式展示)'
-        set((s) => ({
-          boundaryMode: msg.mode,
-          boundaryDepth: msg.depth,
-          nestedTargetName: msg.targetName ?? null,
-          messages:
+        set((s) => {
+          const messages =
             msg.depth > 0
               ? [
                   ...s.messages,
                   {
                     id: `bmode-${Date.now()}-${s.messages.length}`,
-                    kind: 'system',
+                    kind: 'system' as const,
                     ts: Date.now(),
                     text: `[${msg.targetName || '嵌套环境'}] 边界模式: ${modeLabel}`,
                   },
                 ]
-              : s.messages,
-        }))
+              : s.messages
+          return {
+            boundaryMode: msg.mode,
+            boundaryDepth: msg.depth,
+            nestedTargetName: msg.targetName ?? null,
+            messages,
+            runningCommandId: selectRunning(messages, msg.depth)?.commandId ?? null,
+          }
+        })
         break
       }
       case 'command_start': {
@@ -244,38 +271,76 @@ export const useStore = create<AppState>()((set) => ({
           },
         )
 
-        set((s) => ({
-          messages: [...s.messages, ...newMsgs],
-        }))
+        set((s) => {
+          const runningCommandId =
+            s.boundaryDepth > 0
+              ? msg.commandId.startsWith('nest-')
+                ? msg.commandId
+                : s.runningCommandId
+              : msg.commandId
+          return {
+            messages: [...s.messages, ...newMsgs],
+            runningCommandId,
+            commandHistory: appendCommandHistory(s.commandHistory, msg.text),
+          }
+        })
         break
       }
       case 'output': {
-        const lines = msg.content.split('\n').length
-        set((s) => ({
-          messages: s.messages.map((m) => {
-            if (m.commandId !== msg.commandId || m.kind !== 'output') return m
-            const next = { ...m, content: msg.content }
-            // 自动折叠只在非分页长文本气泡且跨过阈值时置一次 true;用户手动展开/折叠优先于后续增长
-            if (m.collapsed === undefined && lines > COLLAPSE_THRESHOLD && !m.isPager) {
-              next.collapsed = true
+        set((s) => {
+          let targetIdx = -1
+          for (let i = s.messages.length - 1; i >= 0; i--) {
+            const m = s.messages[i]!
+            if (m.commandId === msg.commandId && m.kind === 'output') {
+              targetIdx = i
+              break
             }
-            return next
-          }),
-        }))
+          }
+          if (targetIdx === -1) return s
+          const m = s.messages[targetIdx]!
+          const next = { ...m, content: msg.content }
+          // 自动折叠只在非分页长文本气泡且跨过阈值时置一次 true;用户手动展开/折叠优先于后续增长
+          if (m.collapsed === undefined && !m.isPager && exceedsCollapseThreshold(msg.content)) {
+            next.collapsed = true
+          }
+          const messages = s.messages.slice()
+          messages[targetIdx] = next
+          return { messages }
+        })
         break
       }
       case 'command_end': {
         const status: OutputStatus =
           msg.exitCode === null ? 'ended' : msg.exitCode === 0 ? 'done' : 'failed'
-        set((s) => ({
-          messages: s.messages.map((m) =>
-            m.commandId === msg.commandId && m.kind === 'output'
-              ? { ...m, status, exitCode: msg.exitCode, durationMs: msg.durationMs }
-              : m,
-          ),
-          inputRequest:
-            s.inputRequest?.commandId === msg.commandId ? null : s.inputRequest,
-        }))
+        set((s) => {
+          let targetIdx = -1
+          for (let i = s.messages.length - 1; i >= 0; i--) {
+            const m = s.messages[i]!
+            if (m.commandId === msg.commandId && m.kind === 'output') {
+              targetIdx = i
+              break
+            }
+          }
+          const messages = targetIdx === -1 ? s.messages : s.messages.slice()
+          if (targetIdx !== -1) {
+            messages[targetIdx] = {
+              ...messages[targetIdx]!,
+              status,
+              exitCode: msg.exitCode,
+              durationMs: msg.durationMs,
+            }
+          }
+          const runningCommandId =
+            s.runningCommandId === msg.commandId
+              ? (selectRunning(messages, s.boundaryDepth)?.commandId ?? null)
+              : s.runningCommandId
+          return {
+            messages,
+            runningCommandId,
+            inputRequest:
+              s.inputRequest?.commandId === msg.commandId ? null : s.inputRequest,
+          }
+        })
         break
       }
       case 'fullscreen': {
@@ -351,6 +416,8 @@ export const useStore = create<AppState>()((set) => ({
     set({
       sessionId: null,
       messages: [],
+      runningCommandId: null,
+      commandHistory: [],
       cwd: '~',
       hostname: '',
       sessionName: '',
@@ -379,15 +446,21 @@ export const useStore = create<AppState>()((set) => ({
  * 远程提示符就绪时返回 undefined, 允许正常触发 Tab 补全与命令提交 */
 export function selectRunning(messages: ChatMessage[], boundaryDepth = 0): ChatMessage | undefined {
   if (boundaryDepth > 0) {
-    const runningNest = [...messages]
-      .reverse()
-      .find((m) => m.kind === 'output' && m.commandId?.startsWith('nest-') && m.status === 'running')
-    return runningNest
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!
+      if (m.kind === 'output' && m.commandId?.startsWith('nest-') && m.status === 'running') {
+        return m
+      }
+    }
+    return undefined
   }
-  const last = [...messages]
-    .reverse()
-    .find((m) => m.kind === 'output')
-  return last?.status === 'running' ? last : undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.kind === 'output') {
+      return m.status === 'running' ? m : undefined
+    }
+  }
+  return undefined
 }
 
 

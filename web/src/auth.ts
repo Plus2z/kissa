@@ -63,13 +63,6 @@ async function tauriApiFetch(input: string, init: RequestInit = {}): Promise<Res
   if (url === '/api/user-avatar') {
     if (method === 'HEAD') {
       const exists = await invoke<boolean>('check_user_avatar')
-      if (exists && !cachedTauriAvatar) {
-        invoke<string | null>('get_user_avatar')
-          .then((avatarUrl) => {
-            if (avatarUrl) setTauriUserAvatar(avatarUrl)
-          })
-          .catch(() => {})
-      }
       return new Response(null, { status: exists ? 200 : 404 })
     } else if (method === 'GET') {
       const avatarUrl = await invoke<string | null>('get_user_avatar')

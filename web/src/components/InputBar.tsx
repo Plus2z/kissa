@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type DragEvent } from 'react'
-import { useStore, selectRunning, queuePendingSticker } from '../store'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { useStore, queuePendingSticker } from '../store'
 import { useSettings } from '../settings'
 import { t } from '../i18n'
 import { net, setCompletionHandler, matchDangerClient } from '../net'
@@ -46,12 +48,13 @@ function quoteIfNeeded(word: string): string {
 }
 
 export function InputBar() {
-  const messages = useStore((s) => s.messages)
+  const runningCommandId = useStore((s) => s.runningCommandId)
+  const commandHistory = useStore((s) => s.commandHistory)
   const connStatus = useStore((s) => s.connStatus)
   const fullscreen = useStore((s) => s.fullscreen)
   const boundaryDepth = useStore((s) => s.boundaryDepth)
   const inputRequest = useStore((s) => s.inputRequest)
-  const running = !!selectRunning(messages, boundaryDepth) || fullscreen.active || !!inputRequest
+  const running = !!runningCommandId || fullscreen.active || !!inputRequest
   const [value, setValue] = useState('')
   const [comp, setComp] = useState<CompState | null>(null)
   /** 危险命令待确认状态(前端预检;服务端仍是权威拦截层) */
@@ -76,22 +79,52 @@ export function InputBar() {
   const historyRef = useRef<string[]>([])
   const historyIdxRef = useRef<number>(-1)
   const draftRef = useRef<string>('')
+  // 仅在点击带参数表情包时记录活跃占位符名,避免误拦普通 Shell 命令中的花括号语法
+  const activeTemplateParamsRef = useRef<Set<string>>(new Set())
 
-  // 初始化历史命令
+  // 同步历史命令(仅在 commandHistory 变更时触发,避免跟随每帧输出重算)
   useEffect(() => {
-    const cmds = messages
-      .filter((m) => m.kind === 'command' && m.text && m.text.trim())
-      .map((m) => m.text!)
-    if (cmds.length > 0) {
-      historyRef.current = Array.from(new Set(cmds))
+    historyRef.current = [...commandHistory]
+  }, [commandHistory])
+
+  // Tauri v2 原生文件拖拽监听
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isTauri()) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === 'drop' && event.payload.paths.length > 0) {
+          const inserted = event.payload.paths.map(quoteIfNeeded).join(' ')
+          setValue((prev) => (prev ? `${prev} ${inserted}` : inserted))
+          historyIdxRef.current = -1
+          inputRef.current?.focus()
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => {
+        /* 忽略非 Tauri Webview 监听错误 */
+      })
+
+    return () => {
+      disposed = true
+      unlisten?.()
     }
-  }, [messages])
+  }, [])
 
   // 监听外部重填命令与聚焦事件
   useEffect(() => {
     const handleFill = (e: Event) => {
       const custom = e as CustomEvent<{ text: string }>
       if (custom.detail?.text) {
+        activeTemplateParamsRef.current.clear()
         setValue(custom.detail.text)
         historyIdxRef.current = -1
         inputRef.current?.focus()
@@ -257,32 +290,37 @@ export function InputBar() {
     const text = overrideText !== undefined ? overrideText : value
     if (!text.trim()) return
 
-    // 占位符残留检测
-    const placeholderMatch = /\{([a-zA-Z0-9_-]+)\}/.exec(text)
-    if (placeholderMatch && placeholderMatch.index !== undefined) {
-      setStickerPlaceholderErr(tr.stickerPlaceholderMissing(placeholderMatch[1]))
-      requestAnimationFrame(() => {
-        const el = inputRef.current
-        if (el) {
-          el.focus()
-          el.setSelectionRange(
-            placeholderMatch.index,
-            placeholderMatch.index + placeholderMatch[0].length,
-          )
+    // 占位符残留检测: 仅检测当前选中表情包声明的参数占位符,避免误拦普通 Shell 语法
+    if (activeTemplateParamsRef.current.size > 0) {
+      const placeholderRe = /\{([a-zA-Z0-9_-]+)\}/g
+      let placeholderMatch: RegExpExecArray | null = null
+      let m: RegExpExecArray | null
+      while ((m = placeholderRe.exec(text)) !== null) {
+        if (m[1] && activeTemplateParamsRef.current.has(m[1])) {
+          placeholderMatch = m
+          break
         }
-      })
-      return
+      }
+      if (placeholderMatch && placeholderMatch.index !== undefined) {
+        const matchIdx = placeholderMatch.index
+        const matchLen = placeholderMatch[0].length
+        setStickerPlaceholderErr(tr.stickerPlaceholderMissing(placeholderMatch[1]!))
+        requestAnimationFrame(() => {
+          const el = inputRef.current
+          if (el) {
+            el.focus()
+            el.setSelectionRange(matchIdx, matchIdx + matchLen)
+          }
+        })
+        return
+      }
     }
     setStickerPlaceholderErr(null)
 
-    // 记录到历史
-    if (!text.startsWith('/')) {
-      historyRef.current = [...historyRef.current.filter((c) => c !== text), text]
-    }
-    historyIdxRef.current = -1
-    draftRef.current = ''
-
     if (!running && text.startsWith('/') && handleSlashCommand(text)) {
+      activeTemplateParamsRef.current.clear()
+      historyIdxRef.current = -1
+      draftRef.current = ''
       setValue('')
       setComp(null)
       setDanger(null)
@@ -290,11 +328,32 @@ export function InputBar() {
     }
 
     if (running) {
+      activeTemplateParamsRef.current.clear()
+      historyIdxRef.current = -1
+      draftRef.current = ''
       setValue('')
       setComp(null)
       net.send({ type: 'stdin', data: text + '\n' })
       return
     }
+
+    // 危险命令预检放在嵌套会话分支之前,确保 SSH/sudo/docker 等嵌套会话同样要求确认
+    if (!confirmed) {
+      const rule = matchDangerClient(text)
+      if (rule) {
+        setDanger({ rule, text })
+        return // 先确认,不发送
+      }
+    }
+
+    // 记录到历史
+    if (!text.startsWith('/')) {
+      historyRef.current = [...historyRef.current.filter((c) => c !== text), text]
+    }
+    historyIdxRef.current = -1
+    draftRef.current = ''
+    activeTemplateParamsRef.current.clear()
+
     if (boundaryDepth > 0) {
       // 嵌套 Shell 场景：命令通过 stdin 流入远程 PTY，由哨兵/OSC133 自动切分子命令气泡
       setValue('')
@@ -302,13 +361,6 @@ export function InputBar() {
       setDanger(null)
       net.send({ type: 'stdin', data: text + '\n' })
       return
-    }
-    if (!confirmed) {
-      const rule = matchDangerClient(text)
-      if (rule) {
-        setDanger({ rule, text })
-        return // 先确认,不发送
-      }
     }
     setValue('')
     setComp(null)
@@ -322,6 +374,7 @@ export function InputBar() {
 
     const rawTemplate = st.commandTemplate
     const params = extractParamsFromTemplate(rawTemplate)
+    activeTemplateParamsRef.current = new Set(params.map((p) => p.name))
 
     queuePendingSticker({
       text: rawTemplate,
@@ -377,15 +430,24 @@ export function InputBar() {
       return
     }
 
-    // 如果存在占位符，Tab 键用于在占位符之间循环跳转
-    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && (!comp || comp.items.length === 0)) {
+    // 如果存在活跃表情包模板占位符，Tab 键用于在占位符之间循环跳转
+    if (
+      e.key === 'Tab' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      activeTemplateParamsRef.current.size > 0 &&
+      (!comp || comp.items.length === 0)
+    ) {
       const el = inputRef.current
       if (el) {
         const matches: Array<{ start: number; end: number }> = []
         const re = /\{([a-zA-Z0-9_-]+)\}/g
         let m: RegExpExecArray | null
         while ((m = re.exec(value)) !== null) {
-          matches.push({ start: m.index, end: m.index + m[0].length })
+          if (m[1] && activeTemplateParamsRef.current.has(m[1])) {
+            matches.push({ start: m.index, end: m.index + m[0].length })
+          }
         }
 
         if (matches.length > 0) {
@@ -441,6 +503,7 @@ export function InputBar() {
             historyIdxRef.current++
           }
           const targetCmd = history[history.length - 1 - historyIdxRef.current]!
+          activeTemplateParamsRef.current.clear()
           setValue(targetCmd)
           requestAnimationFrame(() => {
             inputRef.current?.setSelectionRange(targetCmd.length, targetCmd.length)
@@ -451,6 +514,7 @@ export function InputBar() {
         const history = historyRef.current
         if (historyIdxRef.current !== -1) {
           e.preventDefault()
+          activeTemplateParamsRef.current.clear()
           if (historyIdxRef.current > 0) {
             historyIdxRef.current--
             const targetCmd = history[history.length - 1 - historyIdxRef.current]!
@@ -479,6 +543,8 @@ export function InputBar() {
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
+    // Tauri 桌面端由原生 onDragDropEvent 处理,此处作为浏览器模式降级
+    if (typeof window !== 'undefined' && isTauri()) return
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const paths: string[] = []
       for (let i = 0; i < e.dataTransfer.files.length; i++) {
@@ -509,7 +575,7 @@ export function InputBar() {
             <div className="mb-2.5 text-[11px] text-danger-ink/70">{danger.rule.message}</div>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => submit(true)}
+                onClick={() => submit(true, danger.text)}
                 className="bg-danger rounded-lg px-3 py-1.5 text-[12px] font-medium text-white hover:opacity-90"
               >
                 {tr.dangerProceed}
@@ -624,7 +690,11 @@ export function InputBar() {
             ref={inputRef}
             value={value}
             onChange={(e) => {
-              setValue(e.target.value)
+              const nextVal = e.target.value
+              if (!nextVal) {
+                activeTemplateParamsRef.current.clear()
+              }
+              setValue(nextVal)
               historyIdxRef.current = -1
               setComp(null)
               setDanger(null)

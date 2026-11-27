@@ -1,18 +1,15 @@
 /**
  * 终端真相层:全系统的事实来源。
  *
- * 三部分:
+ * 两部分:
  * 1. 回放缓冲(replay buffer)——完整保留会话至今的 PTY 原始字节(上限内),
  *    供任意时刻重建终端视图;
- * 2. 常驻的无头终端状态机(@xterm/headless)——持续消费字节流,维护正确的
- *    屏幕状态,后续阶段的全屏程序检测、结构化增强都从这里读事实;
- * 3. 可拆卸的可见终端(@xterm/xterm)——用户打开"终端视图"时挂载,先重放
+ * 2. 可拆卸的可见终端(@xterm/xterm)——用户打开"终端视图"时挂载,先重放
  *    缓冲再接实时流;卸载即销毁,不影响真相层。
  *
  * 增强层(聊天气泡)不在本文件管辖范围——它们只是旁路消费者,坏了也不影响这里。
  */
 
-import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -67,8 +64,8 @@ export function getXtermTheme(schemeId: ColorSchemeId = 'default', mode: ThemeMo
 }
 
 class TruthLayer {
-  private headless = new HeadlessTerminal({ cols: 80, rows: 24, scrollback: 5000 })
   private replay: Uint8Array[] = []
+  private replayHead = 0
   private replayBytes = 0
   private term: Terminal | null = null
   private fit: FitAddon | null = null
@@ -84,11 +81,14 @@ class TruthLayer {
 
     this.replay.push(u8)
     this.replayBytes += u8.length
-    while (this.replayBytes > REPLAY_LIMIT && this.replay.length > 1) {
-      this.replayBytes -= this.replay.shift()!.length
+    while (this.replayBytes > REPLAY_LIMIT && this.replay.length - this.replayHead > 1) {
+      this.replayBytes -= this.replay[this.replayHead++]!.length
+    }
+    if (this.replayHead > 64 && this.replayHead * 2 >= this.replay.length) {
+      this.replay = this.replay.slice(this.replayHead)
+      this.replayHead = 0
     }
 
-    this.headless.write(u8)
     this.term?.write(u8)
   }
 
@@ -127,15 +127,19 @@ class TruthLayer {
      * 写入按序串行,最后一个 chunk 消化完再延迟解除屏蔽(等 write 队列排空)。
      */
     this.replaying = true
+    const snapshot = this.replay.slice(this.replayHead)
     let i = 0
     const step = () => {
-      if (i >= this.replay.length) {
+      if (this.term !== term) return
+      if (i >= snapshot.length) {
         setTimeout(() => {
-          this.replaying = false
+          if (this.term === term) {
+            this.replaying = false
+          }
         }, 150)
         return
       }
-      const chunk = this.replay[i++]!
+      const chunk = snapshot[i++]!
       term.write(chunk, step)
     }
     step()
@@ -195,7 +199,7 @@ class TruthLayer {
     }
   }
 
-  /** 卸载可见终端。真相层(回放缓冲 + 无头状态机)继续运转。 */
+  /** 卸载可见终端。真相层(回放缓冲)继续运转。 */
   detach(): void {
     this.replaying = false
     this.resizeObserver?.disconnect()
@@ -210,16 +214,15 @@ class TruthLayer {
   }
 
   get hasContent(): boolean {
-    return this.replay.length > 0
+    return this.replay.length > this.replayHead
   }
 
-  /** 新会话开始:清空回放缓冲与无头状态机(可见实例随 detach 一起处理) */
+  /** 新会话开始:清空回放缓冲(可见实例随 detach 一起处理) */
   reset(): void {
     this.detach()
     this.replay = []
+    this.replayHead = 0
     this.replayBytes = 0
-    this.headless.dispose()
-    this.headless = new HeadlessTerminal({ cols: 80, rows: 24, scrollback: 5000 })
   }
 }
 

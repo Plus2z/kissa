@@ -1,16 +1,63 @@
 //! Tauri IPC commands for Kissa desktop app.
 
 use crate::state::AppState;
-use kissa_core::avatar::find_system_user_avatar;
-use kissa_core::danger::{match_danger, DangerRule};
+use kissa_core::avatar::{find_system_user_avatar, SystemAvatar};
+use kissa_core::danger::DangerRule;
+use kissa_core::manager::check_danger_command;
 use kissa_core::protocol::{ClientMessage, ServerMessage, SshTarget};
-use kissa_core::session::SessionSummary;
-use kissa_core::ssh::SshHost;
+use kissa_core::session::{Session, SessionSummary};
+use kissa_core::ssh::{validate_ssh_target, SshHost};
 use kissa_core::storage::{read_settings, write_settings, StoredSettings};
 use serde::Deserialize;
+use std::sync::OnceLock;
 use tauri::ipc::Channel;
 use tauri::State;
 use tokio::sync::mpsc;
+
+static SYSTEM_AVATAR: OnceLock<Option<SystemAvatar>> = OnceLock::new();
+static SYSTEM_AVATAR_DATA_URL: OnceLock<Option<String>> = OnceLock::new();
+
+fn cached_system_avatar() -> &'static Option<SystemAvatar> {
+    SYSTEM_AVATAR.get_or_init(find_system_user_avatar)
+}
+
+fn ensure_active_session(
+    state: &AppState,
+    active_opt: Option<Session>,
+    tx_opt: &Option<mpsc::UnboundedSender<ServerMessage>>,
+) -> Result<Session, String> {
+    if let Some(s) = active_opt {
+        return Ok(s);
+    }
+    if let Some(s) = state
+        .active_session
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(s);
+    }
+    let new_s = state.create_session(None).map_err(|e| e.to_string())?;
+    if let Some(ref tx) = tx_opt {
+        let (cols, rows) = new_s.get_size();
+        let actual_shell = new_s.shell.clone();
+        let _ = tx.send(ServerMessage::Ready {
+            session_id: new_s.id.clone(),
+            resumed: false,
+            cols,
+            rows,
+            shell: actual_shell,
+            hostname: state.hostname.clone(),
+            seq: Some(0),
+        });
+        new_s.attach(tx.clone(), 0, false);
+    }
+    *state
+        .active_session
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(new_s.clone());
+    Ok(new_s)
+}
 
 #[derive(Deserialize)]
 pub struct CreateSshSessionInput {
@@ -35,7 +82,7 @@ pub async fn session_subscribe(
     channel: Channel<ServerMessage>,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
-    *state.client_tx.lock().unwrap() = Some(tx);
+    *state.client_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
     // Spawn channel forwarding loop
     tokio::spawn(async move {
@@ -54,8 +101,16 @@ pub async fn send_client_message(
     state: State<'_, AppState>,
     msg: ClientMessage,
 ) -> Result<(), String> {
-    let active_opt = state.active_session.read().unwrap().clone();
-    let tx_opt = state.client_tx.lock().unwrap().clone();
+    let active_opt = state
+        .active_session
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let tx_opt = state
+        .client_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
     match msg {
         ClientMessage::Attach {
@@ -73,12 +128,17 @@ pub async fn send_client_message(
                 state.create_session(None).map_err(|e| e.to_string())?
             };
 
-            if let Some((cols, rows)) = *state.pending_size.read().unwrap() {
+            if let Some((cols, rows)) =
+                *state.pending_size.read().unwrap_or_else(|e| e.into_inner())
+            {
                 session.resize(cols, rows);
             }
 
             let resumed = session_id.as_deref() == Some(&session.id);
-            *state.active_session.write().unwrap() = Some(session.clone());
+            *state
+                .active_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
 
             if let Some(old_session) = active_opt {
                 if old_session.id != session.id {
@@ -125,48 +185,27 @@ pub async fn send_client_message(
             confirmed,
             ..
         } => {
-            let s = if let Some(s) = active_opt {
-                s
-            } else {
-                let new_s = state.create_session(None).map_err(|e| e.to_string())?;
-                if let Some(ref tx) = tx_opt {
-                    let (cols, rows) = new_s.get_size();
-                    let actual_shell = new_s.shell.clone();
-                    let _ = tx.send(ServerMessage::Ready {
-                        session_id: new_s.id.clone(),
-                        resumed: false,
-                        cols,
-                        rows,
-                        shell: actual_shell,
-                        hostname: state.hostname.clone(),
-                        seq: Some(0),
-                    });
-                    new_s.attach(tx.clone(), 0, false);
-                }
-                *state.active_session.write().unwrap() = Some(new_s.clone());
-                new_s
-            };
-            let rule = match_danger(&text);
-            if let Some(ref r) = rule {
-                if confirmed != Some(true) {
-                    s.send_system(&format!(
-                        "⛔ 已拦截危险命令(未确认):{}。命令未执行。",
-                        r.message
-                    ));
-                    return Ok(());
-                }
-                s.send_system(&format!("⚠️ 危险命令已确认执行:{}", r.message));
+            let s = ensure_active_session(state.inner(), active_opt, &tx_opt)?;
+            if !check_danger_command(&s, &text, confirmed) {
+                return Ok(());
             }
             s.write_command(&text);
         }
         ClientMessage::Stdin { data } => {
-            if let Some(s) = active_opt {
-                s.write_stdin(&data);
-            }
+            let s = ensure_active_session(state.inner(), active_opt, &tx_opt)?;
+            s.write_stdin(&data);
         }
         ClientMessage::Resize { cols, rows } => {
-            *state.pending_size.write().unwrap() = Some((cols, rows));
-            let s = state.active_session.read().unwrap().clone().or(active_opt);
+            *state
+                .pending_size
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some((cols, rows));
+            let s = state
+                .active_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .or(active_opt);
             if let Some(s) = s {
                 s.resize(cols, rows);
             }
@@ -176,9 +215,8 @@ pub async fn send_client_message(
             text,
             cursor,
         } => {
-            if let Some(s) = active_opt {
-                s.complete(token, text, cursor);
-            }
+            let s = ensure_active_session(state.inner(), active_opt, &tx_opt)?;
+            s.complete(token, text, cursor);
         }
         ClientMessage::Rename { session_id, name } => {
             if let Some(s) = state.get_session(&session_id) {
@@ -207,12 +245,14 @@ pub fn get_danger_rules() -> Vec<DangerRule> {
 
 #[tauri::command]
 pub fn check_user_avatar() -> bool {
-    find_system_user_avatar().is_some()
+    cached_system_avatar().is_some()
 }
 
 #[tauri::command]
 pub fn get_user_avatar() -> Option<String> {
-    find_system_user_avatar().map(|a| a.to_data_url())
+    SYSTEM_AVATAR_DATA_URL
+        .get_or_init(|| cached_system_avatar().as_ref().map(|a| a.to_data_url()))
+        .clone()
 }
 
 #[tauri::command]
@@ -243,6 +283,7 @@ pub fn create_ssh_session(
     } else {
         return Err("Missing host or target".to_string());
     };
+    validate_ssh_target(&ssh_target)?;
     kissa_core::ssh::record_ssh_host(&ssh_target);
 
     let s = state.create_session(Some(ssh_target)).map_err(|e| e.to_string())?;

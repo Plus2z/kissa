@@ -4,6 +4,7 @@ import { useSettings } from '../settings'
 import { t } from '../i18n'
 import { Avatar } from './Avatar'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { copyToClipboard } from './clipboard'
 
 function fmtTime(ts: number): string {
   const d = new Date(ts)
@@ -20,7 +21,7 @@ export function CommandBubble({ msg }: { msg: ChatMessage }) {
 
   const copyCommand = async () => {
     if (!msg.text) return
-    await navigator.clipboard.writeText(msg.text)
+    await copyToClipboard(msg.text)
   }
 
   const fillCommand = () => {

@@ -6,6 +6,7 @@ pub mod assets;
 pub mod avatar;
 pub mod completion;
 pub mod danger;
+pub mod manager;
 pub mod protocol;
 pub mod pty;
 pub mod sandbox;

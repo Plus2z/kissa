@@ -71,6 +71,7 @@ export const I18N = {
     submit: '提交',
     pwdPlaceholder: '输入密码,回车提交',
     textPromptPlaceholder: '输入内容,回车提交',
+    binaryFile: '二进制文件',
 
     // 分页阅读器 (PagerBubble)
     pageUp: '上一页',
@@ -85,6 +86,7 @@ export const I18N = {
     searchInText: '在内容中搜索...',
     noMatches: '无匹配项',
     inputPlaceholderPager: '分页交互中: 输入 q 退出 · 空格/b 翻页 · /关键词 搜索',
+    pagerShortcutsHint: '快捷键: 空格/b 翻页 · / 搜索 · q 退出 · Tab 输入 · Ctrl+Tab 退出输入',
 
     // 终端视图 (TerminalPane)
     terminalPaneSubFullscreen: '全屏程序运行中 — 键盘直接操作程序,退出后自动返回对话',
@@ -291,6 +293,7 @@ export const I18N = {
     submit: 'Submit',
     pwdPlaceholder: 'Enter password, press Enter to submit',
     textPromptPlaceholder: 'Enter text, press Enter to submit',
+    binaryFile: 'Binary file',
 
     // Pager (PagerBubble)
     pageUp: 'Page Up',
@@ -305,6 +308,7 @@ export const I18N = {
     searchInText: 'Search in text...',
     noMatches: 'No matches',
     inputPlaceholderPager: 'Pager active: type q to exit · Space/b to page · /pattern to search',
+    pagerShortcutsHint: 'Keys: Space/b page · / search · q exit · Tab input · Ctrl+Tab focus pager',
 
     // Terminal view (TerminalPane)
     terminalPaneSubFullscreen: 'Fullscreen program active — interact with keyboard, returns to chat on exit',

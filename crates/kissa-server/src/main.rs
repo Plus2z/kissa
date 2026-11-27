@@ -6,7 +6,7 @@ mod state;
 mod ws;
 
 use auth::auth_middleware;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get};
@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 #[tokio::main]
@@ -54,7 +54,27 @@ async fn main() -> Result<(), anyhow::Error> {
         tracing::info!("Serving static files from {}", dist.display());
     }
 
-    let dist_for_fallback = dist_found.clone();
+    let serve_dir = dist_found.map(|dist| {
+        let index = dist.join("index.html");
+        ServeDir::new(dist).fallback(ServeFile::new(index))
+    });
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            |origin: &HeaderValue, req_parts: &axum::http::request::Parts| {
+                let Ok(origin_str) = origin.to_str() else {
+                    return false;
+                };
+                let host_header = req_parts
+                    .headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok());
+                auth::is_allowed_origin(origin_str, host_header)
+            },
+        ))
+        .allow_methods(Any)
+        .allow_headers(Any);
+
     let app = Router::new()
         .route("/ws", get(ws::ws_handler))
         .route(
@@ -75,7 +95,7 @@ async fn main() -> Result<(), anyhow::Error> {
                 .delete(routes::ssh_hosts::delete_ssh_host),
         )
         .fallback(move |req: axum::extract::Request| {
-            let dist = dist_for_fallback.clone();
+            let serve_dir = serve_dir.clone();
             async move {
                 let path = req.uri().path();
                 if path.starts_with("/api/") || path == "/api" || path.starts_with("/ws") {
@@ -86,9 +106,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         .into_response();
                 }
 
-                if let Some(dist) = dist {
-                    let index = dist.join("index.html");
-                    let serve_dir = ServeDir::new(&dist).fallback(ServeFile::new(index));
+                if let Some(serve_dir) = serve_dir {
                     match serve_dir.oneshot(req).await {
                         Ok(res) => return res.into_response(),
                         Err(e) => {
@@ -105,7 +123,7 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         })
         .layer(middleware::from_fn(auth_middleware))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state.clone());
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
     tracing::info!("kissa-server listening on ws://{}:{}/ws", host, port);

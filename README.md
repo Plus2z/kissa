@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./desktop/icons/icon-128.png" alt="Kissa Logo" width="100" />
+<img src="./docs/assets/icon-128.png" alt="Kissa Logo" width="100" />
 
 # Kissa (Terminal-Chat)
 
@@ -48,7 +48,7 @@
 - **状态与退出码标识**：运行中实时闪烁指示，成功展示绿色状态，失败高亮非零退出码并精确统计运行耗时。
 
 ### 🛡️ 稳固的双层架构 (Truth Layer)
-- **常驻真相层**：由 `@xterm/headless` 持续消化全量字节流并维护 4MB 回放缓冲（Replay Buffer）。
+- **常驻真相层**：持续记录全量原始 PTY 字节流并维护 4MB 循环回放缓冲（Replay Buffer）。
 - **一键切换终端**：顶栏与右键随时可切入可见终端（xterm.js），键盘输入直连 PTY，支持无缝终端 resize（TIOCSWINSZ）与历史完整重放。
 
 ### 🖥️ 全屏与 TUI 程序无缝感知
@@ -234,7 +234,7 @@ KISSA_SANDBOX=bwrap KISSA_WORKSPACE="$PWD" cargo run -p kissa-server
 - **前端视图**：[React 18](https://react.dev/) + [TypeScript 5.7](https://www.typescriptlang.org/) + [Tailwind CSS v4](https://tailwindcss.com/)
 - **状态管理**：[Zustand 5](https://github.com/pmndrs/zustand)
 - **虚拟滚动**：[React Virtuoso](https://virtuoso.dev/)
-- **终端仿真**：[@xterm/xterm](https://xtermjs.org/) + [@xterm/headless](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
+- **终端仿真**：[@xterm/xterm](https://xtermjs.org/) + [@xterm/addon-fit](https://xtermjs.org/)
 - **无头服务**：[Axum](https://github.com/tokio-rs/axum) (`kissa-server`) + WebSocket
 
 ---
@@ -252,6 +252,7 @@ npm run typecheck
 
 # 运行 Rust 规范检查
 cargo clippy --workspace -- -D warnings
+```
 
 ---
 

@@ -1,33 +1,48 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import type { ChatMessage } from '../store'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useStore } from '../store'
 import { useSettings } from '../settings'
 import { t } from '../i18n'
 
+const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g
+
+function stripAnsi(s: string): string {
+  return s.includes('\x1b') ? s.replace(ANSI_RE, '') : s
+}
+
 interface SearchOverlayProps {
-  messages: ChatMessage[]
   onClose: () => void
   onNavigate: (index: number) => void
 }
 
-export function SearchOverlay({ messages, onClose, onNavigate }: SearchOverlayProps) {
+export function SearchOverlay({ onClose, onNavigate }: SearchOverlayProps) {
+  const messages = useStore((s) => s.messages)
   const [query, setQuery] = useState('')
   const [currentMatchIdx, setCurrentMatchIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const language = useSettings((s) => s.language)
   const tr = t(language)
 
-  // 检索匹配的消息索引
-  const matches = query.trim()
-    ? messages
-        .map((m, idx) => {
-          const q = query.toLowerCase()
-          if (m.kind === 'command' && m.text?.toLowerCase().includes(q)) return idx
-          if (m.kind === 'output' && m.content?.toLowerCase().includes(q)) return idx
-          if (m.kind === 'system' && m.text?.toLowerCase().includes(q)) return idx
-          return -1
-        })
-        .filter((idx) => idx !== -1)
-    : []
+  // 检索匹配的消息索引(剥离 ANSI 转义序列,避免颜色码干扰匹配)
+  const matches = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return []
+    const res: number[] = []
+    for (let idx = 0; idx < messages.length; idx++) {
+      const m = messages[idx]!
+      if (m.kind === 'command' && m.text?.toLowerCase().includes(q)) {
+        res.push(idx)
+      } else if (
+        m.kind === 'output' &&
+        m.content &&
+        stripAnsi(m.content).toLowerCase().includes(q)
+      ) {
+        res.push(idx)
+      } else if (m.kind === 'system' && m.text?.toLowerCase().includes(q)) {
+        res.push(idx)
+      }
+    }
+    return res
+  }, [messages, query])
 
   useEffect(() => {
     inputRef.current?.focus()

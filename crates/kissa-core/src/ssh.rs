@@ -54,6 +54,13 @@ pub fn parse_ssh_target(cmdline: &str) -> Option<SshTarget> {
             continue;
         }
 
+        if t == "--" {
+            if let Some(next) = tokens.get(i + 1) {
+                target = Some(next);
+            }
+            break;
+        }
+
         if t.starts_with('-') {
             i += 1;
             continue;
@@ -64,6 +71,11 @@ pub fn parse_ssh_target(cmdline: &str) -> Option<SshTarget> {
     }
 
     let raw_target = target?;
+    let raw_target = raw_target
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| raw_target.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(raw_target);
     let (u, h) = if let Some(at) = raw_target.rfind('@') {
         let parsed_user = &raw_target[..at];
         let final_user = if !parsed_user.is_empty() {
@@ -100,16 +112,53 @@ pub fn format_ssh_target(t: &SshTarget) -> String {
     }
 }
 
+fn validate_ssh_field(value: &str, field_name: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err(format!("Invalid SSH {}: cannot start with '-'", field_name));
+    }
+    for c in value.chars() {
+        if c.is_whitespace()
+            || c.is_ascii_control()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '\\' | '\'' | '"' | '\n' | '\r'
+            )
+        {
+            return Err(format!("Invalid character in SSH {}", field_name));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_ssh_target(t: &SshTarget) -> Result<(), String> {
+    if t.host.is_empty() {
+        return Err("SSH host cannot be empty".to_string());
+    }
+    if t.port == 0 {
+        return Err("SSH port must be greater than 0".to_string());
+    }
+    validate_ssh_field(&t.host, "host")?;
+    if !t.user.is_empty() {
+        validate_ssh_field(&t.user, "user")?;
+    }
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn build_ssh_command(t: &SshTarget) -> String {
     let base = if !t.user.is_empty() {
         format!("{}@{}", t.user, t.host)
     } else {
         t.host.clone()
     };
+    let quoted = shell_single_quote(&base);
     if t.port != 22 {
-        format!("ssh -p {} {}", t.port, base)
+        format!("ssh -p {} -- {}", t.port, quoted)
     } else {
-        format!("ssh {}", base)
+        format!("ssh -- {}", quoted)
     }
 }
 
@@ -261,7 +310,8 @@ mod tests {
             port: 2222,
         };
         assert_eq!(format_ssh_target(&t), "howard@server -p 2222");
-        assert_eq!(build_ssh_command(&t), "ssh -p 2222 howard@server");
+        assert_eq!(build_ssh_command(&t), "ssh -p 2222 -- 'howard@server'");
+        assert_eq!(parse_ssh_target(&build_ssh_command(&t)), Some(t));
 
         let t_std = SshTarget {
             user: "howard".into(),
@@ -269,6 +319,95 @@ mod tests {
             port: 22,
         };
         assert_eq!(format_ssh_target(&t_std), "howard@server");
-        assert_eq!(build_ssh_command(&t_std), "ssh howard@server");
+        assert_eq!(build_ssh_command(&t_std), "ssh -- 'howard@server'");
+        assert_eq!(parse_ssh_target(&build_ssh_command(&t_std)), Some(t_std));
+    }
+
+    #[test]
+    fn test_validate_ssh_target() {
+        let valid = SshTarget {
+            user: "howard".into(),
+            host: "192.168.1.10".into(),
+            port: 22,
+        };
+        assert!(validate_ssh_target(&valid).is_ok());
+
+        let valid_no_user = SshTarget {
+            user: "".into(),
+            host: "my-server.example.com".into(),
+            port: 2222,
+        };
+        assert!(validate_ssh_target(&valid_no_user).is_ok());
+
+        // Empty host / port 0
+        assert!(validate_ssh_target(&SshTarget {
+            user: "root".into(),
+            host: "".into(),
+            port: 22,
+        })
+        .is_err());
+        assert!(validate_ssh_target(&SshTarget {
+            user: "root".into(),
+            host: "example.com".into(),
+            port: 0,
+        })
+        .is_err());
+
+        // Command & option injection payloads in host
+        let bad_hosts = [
+            "-oProxyCommand=id",
+            "host; rm -rf /",
+            "host && id",
+            "host | cat /etc/passwd",
+            "host$(whoami)",
+            "host`id`",
+            "host(a)",
+            "host)a",
+            "host<in",
+            "host>out",
+            "host\\name",
+            "host'name",
+            "host\"name",
+            "host\nid",
+            "host\rid",
+            "host with space",
+            "host\x07bell",
+        ];
+        for bad_host in bad_hosts {
+            let res = validate_ssh_target(&SshTarget {
+                user: "user".into(),
+                host: bad_host.into(),
+                port: 22,
+            });
+            assert!(res.is_err(), "Expected host {:?} to be rejected", bad_host);
+        }
+
+        // Command & option injection payloads in user
+        let bad_users = [
+            "-lroot",
+            "user;id",
+            "user$(id)",
+            "user name",
+            "user\nid",
+            "user'name",
+        ];
+        for bad_user in bad_users {
+            let res = validate_ssh_target(&SshTarget {
+                user: bad_user.into(),
+                host: "server".into(),
+                port: 22,
+            });
+            assert!(res.is_err(), "Expected user {:?} to be rejected", bad_user);
+        }
+    }
+
+    #[test]
+    fn test_build_ssh_command_escapes_single_quotes() {
+        let crafted = SshTarget {
+            user: "a'b".into(),
+            host: "c;id".into(),
+            port: 22,
+        };
+        assert_eq!(build_ssh_command(&crafted), "ssh -- 'a'\\''b@c;id'");
     }
 }

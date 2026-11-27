@@ -24,7 +24,6 @@ export default function App() {
   const hostname = useStore((s) => s.hostname)
   const sessionName = useStore((s) => s.sessionName)
   const sshTarget = useStore((s) => s.sshTarget)
-  const messages = useStore((s) => s.messages)
   const [showTerminal, setShowTerminal] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [showSessions, setShowSessions] = useState(false)
@@ -37,6 +36,8 @@ export default function App() {
   const fontSize = useSettings((s) => s.fontSize)
   const fontFamily = useSettings((s) => s.fontFamily)
   const termAvatar = useSettings((s) => s.termAvatar)
+  const language = useSettings((s) => s.language)
+  const tr = t(language)
   const fullscreen = useStore((s) => s.fullscreen)
   const boundaryMode = useStore((s) => s.boundaryMode)
   const boundaryDepth = useStore((s) => s.boundaryDepth)
@@ -89,7 +90,7 @@ export default function App() {
   }, [fontFamily])
 
   const handleExport = () => {
-    const md = formatSessionAsMarkdown(messages, {
+    const md = formatSessionAsMarkdown(useStore.getState().messages, {
       sessionName,
       hostname,
       targetName:
@@ -161,7 +162,7 @@ export default function App() {
               id: `sys-clear-${Date.now()}`,
               kind: 'system',
               ts: Date.now(),
-              text: '✨ 聊天界面已清空 (Ctrl+L)',
+              text: tr.chatClearedCtrlL,
             },
           ],
         })
@@ -185,10 +186,7 @@ export default function App() {
       window.removeEventListener('kissa:export', onExportEv)
       window.removeEventListener('kissa:open-ssh', onOpenSshEv)
     }
-  }, [showTerminal, showSettings, showSessions, showSearch, messages, sessionName, hostname, nestedTargetName, sshTarget])
-
-  const language = useSettings((s) => s.language)
-  const tr = t(language)
+  }, [showTerminal, showSettings, showSessions, showSearch, sessionName, hostname, nestedTargetName, sshTarget, tr.chatClearedCtrlL])
 
   const statusColor =
     connStatus === 'ready' ? 'bg-brand' : connStatus === 'connecting' ? 'bg-amber-400' : 'bg-danger'
@@ -304,7 +302,6 @@ export default function App() {
 
       {showSearch && (
         <SearchOverlay
-          messages={messages}
           onClose={() => setShowSearch(false)}
           onNavigate={(idx) => messageListRef.current?.scrollToIndex(idx)}
         />

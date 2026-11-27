@@ -26,5 +26,5 @@ if [[ -z "$__KISSA_ZSH_INTEGRATED" ]]; then
   add-zsh-hook precmd __kissa_precmd
   add-zsh-hook preexec __kissa_preexec
 
-  PS1='%{\033]133;B\007%}'"$PS1"
+  PS1="$PS1"'%{\033]133;B\007%}'
 fi

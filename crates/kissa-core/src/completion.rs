@@ -1,6 +1,7 @@
-//! Tab completion engine using an auxiliary Bash process matching completion.ts.
+//! Tab completion engine with Rust native fast-paths and auxiliary Bash completion fallback.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -16,6 +17,22 @@ static CMD_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     .into_iter()
     .collect()
 });
+
+static SIMPLE_FS_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "cd", "ls", "cat", "rm", "cp", "mv", "head", "tail", "less", "vim", "nvim", "nano",
+    ]
+    .into_iter()
+    .collect()
+});
+
+const SHELL_BUILTINS: &[&str] = &[
+    "alias", "bg", "builtin", "cd", "command", "declare", "dirs", "echo", "eval", "exec",
+    "exit", "export", "false", "fg", "hash", "help", "history", "jobs", "kill", "local",
+    "logout", "popd", "printf", "pushd", "pwd", "read", "return", "set", "shift", "shopt",
+    "source", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask",
+    "unalias", "unset", "wait",
+];
 
 fn is_boundary(c: char) -> bool {
     c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '$' | '`' | '\'' | '"' | '=')
@@ -247,16 +264,238 @@ pub struct CompletionResponse {
     pub mode: String,
 }
 
+fn extract_active_command(text: &str, cursor_byte: usize) -> Option<String> {
+    let cursor_byte = cursor_byte.min(text.len());
+    let mut seg_start = 0;
+    for (i, c) in text[..cursor_byte].char_indices() {
+        if matches!(c, ';' | '|' | '&' | '(' | '{') {
+            seg_start = i + c.len_utf8();
+        }
+    }
+
+    let segment = text[seg_start..cursor_byte].trim_start();
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if is_var_assign(t) {
+            i += 1;
+            continue;
+        }
+        if CMD_PREFIXES.contains(t) {
+            i += 1;
+            while i < tokens.len() {
+                let opt = tokens[i];
+                if opt == "-u" || opt == "--user" || opt == "-g" || opt == "--group" || opt == "-C" {
+                    i += 2;
+                } else if opt.starts_with('-') || is_var_assign(opt) || CMD_PREFIXES.contains(opt) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let base = Path::new(t)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or(t);
+        return Some(base.to_string());
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn complete_commands_native(prefix: &str) -> Vec<String> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = BTreeSet::new();
+
+    for &builtin in SHELL_BUILTINS {
+        if builtin.starts_with(prefix) {
+            matches.insert(builtin.to_string());
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with(prefix) || matches.contains(&name) {
+                    continue;
+                }
+                if is_executable_file(&entry.path()) {
+                    matches.insert(name);
+                }
+            }
+        }
+    }
+
+    matches.into_iter().take(MAX_ITEMS).collect()
+}
+
+fn complete_filesystem_path(word: &str, cwd: &str, dirs_only: bool) -> (Vec<String>, Vec<String>) {
+    if word == "~" {
+        if dirs::home_dir().is_some() {
+            return (vec!["~".to_string()], vec!["~".to_string()]);
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    let (search_dir, display_prefix, file_prefix): (PathBuf, String, &str) =
+        if let Some(rest) = word.strip_prefix("~/") {
+            let Some(home) = dirs::home_dir() else {
+                return (Vec::new(), Vec::new());
+            };
+            if let Some(slash_idx) = rest.rfind('/') {
+                let sub = &rest[..=slash_idx];
+                (home.join(sub), format!("~/{}", sub), &rest[slash_idx + 1..])
+            } else {
+                (home, "~/".to_string(), rest)
+            }
+        } else if let Some(slash_idx) = word.rfind('/') {
+            let dir_part = &word[..=slash_idx];
+            let file_part = &word[slash_idx + 1..];
+            let search = if dir_part.starts_with('/') {
+                PathBuf::from(dir_part)
+            } else {
+                Path::new(cwd).join(dir_part)
+            };
+            (search, dir_part.to_string(), file_part)
+        } else {
+            (PathBuf::from(cwd), String::new(), word)
+        };
+
+    let Ok(entries) = std::fs::read_dir(search_dir) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let show_hidden = file_prefix.starts_with('.');
+    let mut matched: BTreeMap<String, bool> = BTreeMap::new();
+
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name.starts_with(file_prefix) {
+            continue;
+        }
+        let is_dir = std::fs::metadata(entry.path())
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if dirs_only && !is_dir {
+            continue;
+        }
+        let display = format!("{}{}", display_prefix, name);
+        matched.insert(display, is_dir);
+    }
+
+    let mut items = Vec::with_capacity(matched.len().min(MAX_ITEMS));
+    let mut dirs = Vec::new();
+    for (path, is_dir) in matched.into_iter().take(MAX_ITEMS) {
+        if is_dir {
+            dirs.push(path.clone());
+        }
+        items.push(path);
+    }
+
+    (items, dirs)
+}
+
 pub async fn compute_completions(text: &str, cursor: usize, cwd: &str) -> CompletionResponse {
     let ctx = word_context_at(text, cursor);
 
-    let valid_cwd = if std::path::Path::new(cwd).is_dir() {
+    let valid_cwd = if Path::new(cwd).is_dir() {
         cwd
     } else {
         "/tmp"
     };
 
     let cursor_byte = utf16_to_byte_offset(text, cursor);
+
+    // Native Rust fast-path for command completion
+    if ctx.mode == "command" {
+        let word = ctx.word.clone();
+        let cwd_owned = valid_cwd.to_string();
+        let is_path_like = word.contains('/') || word.starts_with('.') || word.starts_with('~');
+        let (items, dirs) = tokio::task::spawn_blocking(move || {
+            if is_path_like {
+                complete_filesystem_path(&word, &cwd_owned, false)
+            } else {
+                (complete_commands_native(&word), Vec::new())
+            }
+        })
+        .await
+        .unwrap_or_default();
+
+        return CompletionResponse {
+            items,
+            dirs,
+            start: ctx.start,
+            end: ctx.end,
+            mode: ctx.mode,
+        };
+    }
+
+    // Native Rust fast-path for simple filesystem path completion
+    if !ctx.word.starts_with('-') {
+        let is_path_like =
+            ctx.word.contains('/') || ctx.word.starts_with('.') || ctx.word.starts_with('~');
+        let active_cmd = extract_active_command(text, cursor_byte);
+        let is_simple_fs_cmd = active_cmd
+            .as_deref()
+            .is_some_and(|c| SIMPLE_FS_COMMANDS.contains(c));
+
+        if is_path_like || is_simple_fs_cmd {
+            let dirs_only = matches!(active_cmd.as_deref(), Some("cd" | "pushd" | "rmdir"));
+            let word = ctx.word.clone();
+            let cwd_owned = valid_cwd.to_string();
+            let (items, dirs) = tokio::task::spawn_blocking(move || {
+                complete_filesystem_path(&word, &cwd_owned, dirs_only)
+            })
+            .await
+            .unwrap_or_default();
+
+            return CompletionResponse {
+                items,
+                dirs,
+                start: ctx.start,
+                end: ctx.end,
+                mode: ctx.mode,
+            };
+        }
+    }
+
     let char_cursor = text[..cursor_byte].chars().count();
     let cursor_str = char_cursor.to_string();
     let child = Command::new("bash")
@@ -383,5 +622,61 @@ mod tests {
         let res = compute_completions("ech", 3, "/tmp").await;
         assert_eq!(res.mode, "command");
         assert!(res.items.contains(&"echo".to_string()));
+    }
+
+    #[test]
+    fn test_native_command_completion_fast_path() {
+        assert!(complete_commands_native("").is_empty());
+        let cmds = complete_commands_native("ech");
+        assert!(cmds.contains(&"echo".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_native_filesystem_completion_fast_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("beta.log"), b"b").unwrap();
+        std::fs::write(dir.path().join(".hidden"), b"h").unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("subdir/nested.txt"), b"n").unwrap();
+
+        let cwd = dir.path().to_str().unwrap();
+
+        // Simple fs command (`ls `) returns non-hidden files and dirs
+        let ls_res = compute_completions("ls ", 3, cwd).await;
+        assert_eq!(ls_res.mode, "file");
+        assert_eq!(ls_res.start, 3);
+        assert_eq!(ls_res.end, 3);
+        assert!(ls_res.items.contains(&"alpha.txt".to_string()));
+        assert!(ls_res.items.contains(&"beta.log".to_string()));
+        assert!(ls_res.items.contains(&"subdir".to_string()));
+        assert!(!ls_res.items.contains(&".hidden".to_string()));
+        assert_eq!(ls_res.dirs, vec!["subdir".to_string()]);
+
+        // `cd ` returns directories only
+        let cd_res = compute_completions("cd ", 3, cwd).await;
+        assert_eq!(cd_res.items, vec!["subdir".to_string()]);
+        assert_eq!(cd_res.dirs, vec!["subdir".to_string()]);
+
+        // Relative path `./a`
+        let rel_res = compute_completions("cat ./a", 7, cwd).await;
+        assert_eq!(rel_res.items, vec!["./alpha.txt".to_string()]);
+        assert_eq!(rel_res.start, 4);
+        assert_eq!(rel_res.end, 7);
+
+        // Nested subdir path `subdir/n`
+        let sub_res = compute_completions("cat subdir/n", 12, cwd).await;
+        assert_eq!(sub_res.items, vec!["subdir/nested.txt".to_string()]);
+
+        // Dotfile prefix `.` includes hidden files
+        let hidden_res = compute_completions("ls .", 4, cwd).await;
+        assert!(hidden_res.items.contains(&".hidden".to_string()));
+
+        // Multi-byte UTF-16 alignment preserved with path fast-path
+        // "echo 你好 ./a" -> 11 UTF-16 code units, "./a" starts at UTF-16 index 8
+        let utf16_res = compute_completions("echo 你好 ./a", 11, cwd).await;
+        assert_eq!(utf16_res.start, 8);
+        assert_eq!(utf16_res.end, 11);
+        assert_eq!(utf16_res.items, vec!["./alpha.txt".to_string()]);
     }
 }

@@ -266,15 +266,15 @@ function scheduleServerSave(snapshot: Snapshot): void {
 /** 启动时从服务端取设置 */
 export async function hydrateSettingsFromServer(): Promise<void> {
   try {
+    const inTauri = typeof window !== 'undefined' && isTauri()
     const [res, avatarRes] = await Promise.all([
       apiFetch('/api/settings'),
-      apiFetch('/api/user-avatar', { method: 'HEAD' }),
+      apiFetch('/api/user-avatar', { method: inTauri ? 'GET' : 'HEAD' }),
     ])
     if (avatarRes.ok) {
-      if (typeof window !== 'undefined' && isTauri()) {
-        const getRes = await apiFetch('/api/user-avatar', { method: 'GET' })
-        if (getRes.ok) {
-          const url = await getRes.text()
+      if (inTauri) {
+        const url = await avatarRes.text()
+        if (url) {
           useSettings.getState().setSysAvatarUrl(url)
           useSettings.getState().setSysAvatarAvailable(true)
         } else {
@@ -302,7 +302,7 @@ export async function hydrateSettingsFromServer(): Promise<void> {
         remote.colorScheme !== undefined && remote.colorScheme in COLOR_SCHEMES
           ? (remote.colorScheme as ColorSchemeId)
           : cur.colorScheme,
-      language: remote.language === 'en' ? 'en' : cur.language,
+      language: remote.language === 'en' || remote.language === 'zh' ? remote.language : cur.language,
       fontSize:
         typeof remote.fontSize === 'number'
           ? Math.min(22, Math.max(11, remote.fontSize))

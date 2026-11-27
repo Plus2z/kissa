@@ -38,13 +38,15 @@ static JOURNALCTL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^journalct
 static SYSTEMCTL_PAGER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^systemctl\s+(status|cat|list-unit-files)\b").unwrap());
 
-pub fn parse_invoked_program(cmdline: &str) -> (String, Vec<&str>) {
-    let prefixes: HashSet<&'static str> = [
+static COMMAND_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
         "sudo", "env", "nohup", "command", "exec", "time", "nice", "builtin",
     ]
     .into_iter()
-    .collect();
+    .collect()
+});
 
+pub fn parse_invoked_program(cmdline: &str) -> (String, Vec<&str>) {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let mut i = 0;
     while i < tokens.len() {
@@ -57,13 +59,13 @@ pub fn parse_invoked_program(cmdline: &str) -> (String, Vec<&str>) {
             i += 1;
             continue;
         }
-        if prefixes.contains(t) {
+        if COMMAND_PREFIXES.contains(t) {
             i += 1;
             while i < tokens.len() {
                 let opt = tokens[i];
                 if opt == "-u" || opt == "--user" || opt == "-g" || opt == "--group" || opt == "-C" {
                     i += 2;
-                } else if opt.starts_with('-') || (opt.contains('=') && !opt.starts_with('-')) || prefixes.contains(opt) {
+                } else if opt.starts_with('-') || (opt.contains('=') && !opt.starts_with('-')) || COMMAND_PREFIXES.contains(opt) {
                     i += 1;
                 } else {
                     break;

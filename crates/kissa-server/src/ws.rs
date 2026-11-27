@@ -5,7 +5,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use kissa_core::danger::match_danger;
+use kissa_core::manager::check_danger_command;
 use kissa_core::protocol::{ClientMessage, ServerMessage};
 use kissa_core::session::Session;
 use tokio::sync::mpsc;
@@ -126,16 +126,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 let Some(s) = ensure_session(&mut session, &state, &tx, &hostname) else {
                     continue;
                 };
-                let rule = match_danger(&text);
-                if let Some(ref r) = rule {
-                    if confirmed != Some(true) {
-                        s.send_system(&format!(
-                            "⛔ 已拦截危险命令(未确认):{}。命令未执行。",
-                            r.message
-                        ));
-                        continue;
-                    }
-                    s.send_system(&format!("⚠️ 危险命令已确认执行:{}", r.message));
+                if !check_danger_command(s, &text, confirmed) {
+                    continue;
                 }
                 s.write_command(&text);
             }

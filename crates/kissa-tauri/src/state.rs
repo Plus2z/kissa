@@ -1,18 +1,36 @@
 //! Global application state managing active terminal sessions for Tauri desktop app.
 
+use kissa_core::manager::SessionManager;
 use kissa_core::protocol::{ServerMessage, SshTarget};
 use kissa_core::session::{Session, SessionSummary};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub sessions: Arc<RwLock<HashMap<String, Session>>>,
+    pub manager: SessionManager,
     pub active_session: Arc<RwLock<Option<Session>>>,
     pub pending_size: Arc<RwLock<Option<(u16, u16)>>>,
     pub client_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ServerMessage>>>>,
     pub hostname: String,
+}
+
+fn clear_if_active(active: &Arc<RwLock<Option<Session>>>, id: &str) {
+    let removed = {
+        let mut guard = active.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|a| a.id == id) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppState {
@@ -22,7 +40,7 @@ impl AppState {
             .unwrap_or_else(|_| "localhost".to_string());
 
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            manager: SessionManager::new(),
             active_session: Arc::new(RwLock::new(None)),
             pending_size: Arc::new(RwLock::new(None)),
             client_tx: Arc::new(Mutex::new(None)),
@@ -31,74 +49,42 @@ impl AppState {
     }
 
     pub fn get_session(&self, id: &str) -> Option<Session> {
-        self.sessions.read().unwrap().get(id).cloned()
+        self.manager.get_session(id)
     }
 
     pub fn create_session(&self, ssh_target: Option<SshTarget>) -> Result<Session, anyhow::Error> {
-        let sessions_clone = Arc::clone(&self.sessions);
         let active_clone = Arc::clone(&self.active_session);
-        let session = Session::new(ssh_target, move |sid| {
-            sessions_clone.write().unwrap().remove(&sid);
-            let is_active = active_clone
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|a| a.id == sid)
-                .unwrap_or(false);
-            if is_active {
-                *active_clone.write().unwrap() = None;
-            }
+        let session = self.manager.create_session_with_hook(ssh_target, move |sid| {
+            clear_if_active(&active_clone, &sid);
         })?;
 
-        if let Some((cols, rows)) = *self.pending_size.read().unwrap() {
+        if let Some((cols, rows)) = *self.pending_size.read().unwrap_or_else(|e| e.into_inner()) {
             session.resize(cols, rows);
         }
 
-        self.sessions
-            .write()
-            .unwrap()
-            .insert(session.id.clone(), session.clone());
         Ok(session)
     }
 
     pub fn dispose_session(&self, id: &str) -> bool {
-        let session = self.sessions.write().unwrap().remove(id);
-        if let Some(s) = session {
-            let is_active = self
-                .active_session
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|a| a.id == id)
-                .unwrap_or(false);
-            if is_active {
-                *self.active_session.write().unwrap() = None;
-            }
-            s.dispose();
-            true
-        } else {
-            false
+        let disposed = self.manager.dispose_session(id);
+        if disposed {
+            clear_if_active(&self.active_session, id);
         }
+        disposed
     }
 
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let mut list: Vec<SessionSummary> = self
-            .sessions
-            .read()
-            .unwrap()
-            .values()
-            .map(|s| s.summary())
-            .collect();
-        list.sort_by_key(|b| std::cmp::Reverse(b.last_active_at));
-        list
+        self.manager.list_sessions()
     }
 
     pub fn shutdown_all(&self) {
-        let mut map = self.sessions.write().unwrap();
-        for (_, session) in map.drain() {
-            session.dispose();
-        }
-        *self.active_session.write().unwrap() = None;
+        self.manager.shutdown_all();
+        let removed = self
+            .active_session
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(removed);
     }
 }
 

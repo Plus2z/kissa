@@ -5,8 +5,8 @@ import {
   useCallback,
   useMemo,
   type KeyboardEvent,
-  type UIEvent,
 } from 'react'
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
 import type { ChatMessage } from '../store'
 import { useStore } from '../store'
 import { net } from '../net'
@@ -15,6 +15,12 @@ import { t } from '../i18n'
 import { Avatar } from './Avatar'
 import { AnsiText } from '../ansi'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { copyToClipboard } from './clipboard'
+
+const PAGER_VIRTUOSO_COMPONENTS = {
+  Header: () => <div className="h-3" />,
+  Footer: () => <div className="h-3" />,
+}
 
 function stripAnsiText(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, '')
@@ -58,7 +64,12 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
   // 滚动与页码计算
   const [pageInfo, setPageInfo] = useState({ current: 1, total: 1, startLine: 1, endLine: 1 })
   const containerRef = useRef<HTMLDivElement>(null)
-  const viewportRef = useRef<HTMLDivElement>(null)
+  const virtuosoRef = useRef<VirtuosoHandle>(null)
+  const scrollerRef = useRef<HTMLElement | null>(null)
+  const visibleRangeRef = useRef<{ startIndex: number; endIndex: number }>({
+    startIndex: 0,
+    endIndex: 0,
+  })
   const searchInputRef = useRef<HTMLInputElement>(null)
 
   // 处理文本行
@@ -95,6 +106,20 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
     return res
   }, [cleanLines, searchQuery])
 
+  // 按行预索引匹配项,避免在逐行渲染时线性查找造成 O(M^2)
+  const matchesByLine = useMemo(() => {
+    const map = new Map<number, MatchItem[]>()
+    for (const m of matches) {
+      const list = map.get(m.lineIdx)
+      if (list) {
+        list.push(m)
+      } else {
+        map.set(m.lineIdx, [m])
+      }
+    }
+    return map
+  }, [matches])
+
   // 当搜索词变更时，重置当前高亮为第 1 处匹配
   useEffect(() => {
     setActiveMatchIdx(0)
@@ -107,13 +132,11 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
       const targetMatch = matches[idx]
       if (!targetMatch) return
 
-      const el = viewportRef.current
-      if (!el) return
-
-      const lineEl = el.querySelector<HTMLElement>(`[data-line="${targetMatch.lineIdx}"]`)
-      if (lineEl) {
-        lineEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      }
+      virtuosoRef.current?.scrollToIndex({
+        index: targetMatch.lineIdx,
+        align: 'center',
+        behavior: 'smooth',
+      })
     },
     [matches],
   )
@@ -124,64 +147,74 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
     }
   }, [activeMatchIdx, matches.length, scrollToMatch])
 
-  // 视口滚动事件: 动态计算当前可见页数与行数范围
-  const handleScroll = (e: UIEvent<HTMLDivElement>) => {
-    const el = e.currentTarget
-    const { scrollTop, scrollHeight, clientHeight } = el
-    const totalLines = lines.length
-    if (totalLines === 0 || clientHeight === 0) return
+  // 虚拟列表可见范围变更: 动态计算当前可见页数与行数范围
+  const handleRangeChanged = useCallback(
+    (range: { startIndex: number; endIndex: number }) => {
+      visibleRangeRef.current = range
+      const totalLines = lines.length
+      if (totalLines === 0) {
+        setPageInfo({ current: 1, total: 1, startLine: 0, endLine: 0 })
+        return
+      }
 
-    const totalPages = Math.max(1, Math.ceil(scrollHeight / clientHeight))
-    const current = Math.min(totalPages, Math.max(1, Math.round(scrollTop / clientHeight) + 1))
+      const startLine = Math.min(totalLines, range.startIndex + 1)
+      const endLine = Math.min(totalLines, Math.max(startLine, range.endIndex + 1))
+      const pageSize = Math.max(1, endLine - startLine + 1)
+      const totalPages = Math.max(1, Math.ceil(totalLines / pageSize))
+      const current = Math.min(totalPages, Math.floor(range.startIndex / pageSize) + 1)
 
-    const ratioStart = scrollHeight > 0 ? scrollTop / scrollHeight : 0
-    const ratioEnd = scrollHeight > 0 ? (scrollTop + clientHeight) / scrollHeight : 1
-
-    const startLine = Math.min(totalLines, Math.max(1, Math.floor(ratioStart * totalLines) + 1))
-    const endLine = Math.min(totalLines, Math.max(startLine, Math.ceil(ratioEnd * totalLines)))
-
-    setPageInfo({ current, total: totalPages, startLine, endLine })
-  }
-
-  // 初始与内容变更时刷新分页指示
-  useEffect(() => {
-    const el = viewportRef.current
-    if (el) {
-      handleScroll({ currentTarget: el } as UIEvent<HTMLDivElement>)
-    }
-  }, [lines.length])
+      setPageInfo({ current, total: totalPages, startLine, endLine })
+    },
+    [lines.length],
+  )
 
   // 操作: 上一页
-  const handlePageUp = () => {
+  const handlePageUp = useCallback(() => {
     if (isRunning) {
       net.send({ type: 'stdin', data: 'b' })
     }
-    const el = viewportRef.current
-    if (el) {
+    const el = scrollerRef.current
+    if (el && el.clientHeight > 0) {
       el.scrollBy({ top: -el.clientHeight * 0.85, behavior: 'smooth' })
+    } else {
+      const { startIndex, endIndex } = visibleRangeRef.current
+      const step = Math.max(1, Math.floor((endIndex - startIndex + 1) * 0.85))
+      virtuosoRef.current?.scrollToIndex({
+        index: Math.max(0, startIndex - step),
+        align: 'start',
+        behavior: 'smooth',
+      })
     }
-  }
+  }, [isRunning])
 
   // 操作: 下一页
-  const handlePageDown = () => {
+  const handlePageDown = useCallback(() => {
     if (isRunning) {
       net.send({ type: 'stdin', data: ' ' })
     }
-    const el = viewportRef.current
-    if (el) {
+    const el = scrollerRef.current
+    if (el && el.clientHeight > 0) {
       el.scrollBy({ top: el.clientHeight * 0.85, behavior: 'smooth' })
+    } else {
+      const { startIndex, endIndex } = visibleRangeRef.current
+      const step = Math.max(1, Math.floor((endIndex - startIndex + 1) * 0.85))
+      virtuosoRef.current?.scrollToIndex({
+        index: Math.min(Math.max(0, lines.length - 1), startIndex + step),
+        align: 'start',
+        behavior: 'smooth',
+      })
     }
-  }
+  }, [isRunning, lines.length])
 
   // 操作: 退出
-  const handleExit = () => {
+  const handleExit = useCallback(() => {
     if (isRunning) {
       // 运行中给 PTY 发送 q
       net.send({ type: 'stdin', data: 'q' })
     }
     // 关闭或切换回普通视图
     togglePager(msg.id)
-  }
+  }, [isRunning, msg.id, togglePager])
 
   // 监听全局与底部控制条派发的 Pager 动作事件
   useEffect(() => {
@@ -211,7 +244,7 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
     }
     window.addEventListener('kissa:pager-action', handlePagerAction)
     return () => window.removeEventListener('kissa:pager-action', handlePagerAction)
-  }, [isRunning, msg.id])
+  }, [handlePageUp, handlePageDown, handleExit])
 
   // 挂载时自动退出输入状态，让 PagerBubble 获得焦点以直接响应快捷键
   useEffect(() => {
@@ -299,7 +332,7 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
   }
 
   const copy = async () => {
-    await navigator.clipboard.writeText(cleanLines.join('\n'))
+    await copyToClipboard(cleanLines.join('\n'))
   }
 
   const menuItems: ContextMenuItem[] = [
@@ -476,67 +509,74 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
           </div>
         )}
 
-        {/* 文本阅读视口 */}
-        <div
-          ref={viewportRef}
-          onScroll={handleScroll}
-          className="min-h-0 flex-1 overflow-y-auto px-4 py-3 font-mono-term term-fs text-bubble-in-ink leading-[1.55] select-text scroll-smooth"
-        >
-          {lines.map((line, idx) => {
-            const clean = cleanLines[idx] ?? ''
-            const q = searchQuery.trim().toLowerCase()
-
-            // 判断是否有高亮
-            if (q && clean.toLowerCase().includes(q)) {
-              // 拆分关键词渲染高亮
-              const lower = clean.toLowerCase()
-              const parts: { text: string; isMatch: boolean; isCurrent: boolean }[] = []
-              let last = 0
-              let pos = 0
-              while (pos < lower.length) {
-                const found = lower.indexOf(q, pos)
-                if (found === -1) break
-                if (found > last) {
-                  parts.push({ text: clean.slice(last, found), isMatch: false, isCurrent: false })
+        {/* 文本阅读视口 (Virtuoso 虚拟列表) */}
+        <div className="min-h-0 flex-1 font-mono-term term-fs text-bubble-in-ink leading-[1.55] select-text">
+          <Virtuoso
+            ref={virtuosoRef}
+            scrollerRef={(el) => {
+              scrollerRef.current = el instanceof HTMLElement ? el : null
+            }}
+            data={lines}
+            rangeChanged={handleRangeChanged}
+            components={PAGER_VIRTUOSO_COMPONENTS}
+            style={{ height: '100%' }}
+            itemContent={(idx, line) => {
+              const lineMatches = matchesByLine.get(idx)
+              if (lineMatches && lineMatches.length > 0) {
+                const clean = cleanLines[idx] ?? ''
+                const activeMatchId = matches[activeMatchIdx]?.id
+                const parts: { text: string; isMatch: boolean; isCurrent: boolean }[] = []
+                let last = 0
+                for (const m of lineMatches) {
+                  if (m.start > last) {
+                    parts.push({ text: clean.slice(last, m.start), isMatch: false, isCurrent: false })
+                  }
+                  parts.push({
+                    text: clean.slice(m.start, m.end),
+                    isMatch: true,
+                    isCurrent: m.id === activeMatchId,
+                  })
+                  last = m.end
                 }
-                const matchObj = matches.find((m) => m.lineIdx === idx && m.start === found)
-                const isCurrent = matchObj ? matchObj.id === matches[activeMatchIdx]?.id : false
-                parts.push({ text: clean.slice(found, found + q.length), isMatch: true, isCurrent })
-                last = found + q.length
-                pos = last
-              }
-              if (last < clean.length) {
-                parts.push({ text: clean.slice(last), isMatch: false, isCurrent: false })
+                if (last < clean.length) {
+                  parts.push({ text: clean.slice(last), isMatch: false, isCurrent: false })
+                }
+
+                return (
+                  <div
+                    data-line={idx}
+                    className="min-h-[1.55em] whitespace-pre-wrap hover:bg-ink/5 rounded-xs px-4"
+                  >
+                    {parts.map((p, pIdx) =>
+                      p.isMatch ? (
+                        <mark
+                          key={pIdx}
+                          className={
+                            p.isCurrent
+                              ? 'bg-brand text-white font-bold rounded-xs px-0.5 shadow-xs ring-1 ring-brand-deep'
+                              : 'bg-yellow-300 dark:bg-yellow-500/40 text-ink rounded-xs px-0.5'
+                          }
+                        >
+                          {p.text}
+                        </mark>
+                      ) : (
+                        <span key={pIdx}>{p.text}</span>
+                      ),
+                    )}
+                  </div>
+                )
               }
 
               return (
-                <div key={idx} data-line={idx} className="whitespace-pre-wrap hover:bg-ink/5 rounded-xs">
-                  {parts.map((p, pIdx) =>
-                    p.isMatch ? (
-                      <mark
-                        key={pIdx}
-                        className={
-                          p.isCurrent
-                            ? 'bg-brand text-white font-bold rounded-xs px-0.5 shadow-xs ring-1 ring-brand-deep'
-                            : 'bg-yellow-300 dark:bg-yellow-500/40 text-ink rounded-xs px-0.5'
-                        }
-                      >
-                        {p.text}
-                      </mark>
-                    ) : (
-                      <span key={pIdx}>{p.text}</span>
-                    ),
-                  )}
+                <div
+                  data-line={idx}
+                  className="min-h-[1.55em] whitespace-pre-wrap hover:bg-ink/5 rounded-xs px-4"
+                >
+                  <AnsiText text={line} />
                 </div>
               )
-            }
-
-            return (
-              <div key={idx} data-line={idx} className="whitespace-pre-wrap hover:bg-ink/5 rounded-xs">
-                <AnsiText text={line} />
-              </div>
-            )
-          })}
+            }}
+          />
         </div>
 
         {/* 底部按键控制条: 上下页 + 搜索 + 退出, 原生终端快捷键提示 */}
@@ -612,7 +652,7 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
           </div>
 
           <div className="text-[10px] text-ink-2/70 hidden md:inline">
-            快捷键: 空格/b 翻页 · / 搜索 · q 退出 · Tab 输入 · Ctrl+Tab 退出输入
+            {tr.pagerShortcutsHint}
           </div>
         </div>
       </div>

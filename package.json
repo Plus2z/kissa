@@ -5,9 +5,7 @@
   "description": "Kissa —— 以真实终端状态为事实来源,聊天气泡只是增强视图",
   "type": "module",
   "workspaces": [
-    "server",
-    "web",
-    "desktop"
+    "web"
   ],
   "scripts": {
     "dev": "concurrently -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\"",
@@ -32,9 +30,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.5",
-    "concurrently": "^9.1.2"
-  },
-  "allowScripts": {
-    "electron@33.4.11": true
+    "concurrently": "^9.1.2",
+    "ws": "^8.18.0"
   }
 }

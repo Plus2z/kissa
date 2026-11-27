@@ -151,31 +151,33 @@ export function SessionPanel({ onClose }: { onClose: () => void }) {
                 (session.id === activeId ? 'border-brand bg-brand-bg' : 'border-line bg-canvas')
               }
             >
-              <button
-                onClick={() => {
-                  if (session.id !== activeId) switchSession(session.id)
-                  onClose()
-                }}
-                className="block w-full text-left"
-              >
-                <div className="flex items-center justify-between gap-1">
+              <div className="flex items-start justify-between gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (session.id !== activeId) switchSession(session.id)
+                    onClose()
+                  }}
+                  className="min-w-0 flex-1 text-left"
+                >
                   <div className="truncate text-[13px] font-medium">{displayName(session, language)}</div>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      setRenamingId(renamingId === session.id ? null : session.id)
-                    }}
-                    className="shrink-0 text-[10px] text-ink-2 hover:text-ink"
-                    title={tr.renameTerminal}
-                  >
-                    ✎
-                  </button>
-                </div>
-                <div className="mt-1 text-[11px] text-ink-2">
-                  {session.connected ? tr.sessionConnected : tr.sessionBgAlive} · {session.sandboxMode === 'bwrap' ? tr.modeSandbox : tr.modeHost}
-                  {session.sshTarget && <span className="text-brand-deep"> · SSH</span>}
-                </div>
-              </button>
+                  <div className="mt-1 text-[11px] text-ink-2">
+                    {session.connected ? tr.sessionConnected : tr.sessionBgAlive} · {session.sandboxMode === 'bwrap' ? tr.modeSandbox : tr.modeHost}
+                    {session.sshTarget && <span className="text-brand-deep"> · SSH</span>}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingId(renamingId === session.id ? null : session.id)
+                  }}
+                  className="shrink-0 rounded p-0.5 text-[10px] text-ink-2 hover:bg-ink/5 hover:text-ink"
+                  title={tr.renameTerminal}
+                  aria-label={tr.renameTerminal}
+                >
+                  ✎
+                </button>
+              </div>
               {renamingId === session.id && (
                 <RenameInline session={session} lang={language} onDone={() => setRenamingId(null)} />
               )}

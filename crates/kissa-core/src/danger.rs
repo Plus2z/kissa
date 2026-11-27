@@ -50,7 +50,7 @@ pub fn get_danger_rules() -> Vec<DangerRule> {
         },
         DangerRule {
             id: "sql-drop".into(),
-            pattern: r"\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b".into(),
+            pattern: r"(?i)\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b".into(),
             message: "SQL 删除表/库,数据不可恢复".into(),
         },
         DangerRule {
@@ -98,5 +98,12 @@ mod tests {
         assert!(match_danger("git push -f origin main").is_some());
         assert!(match_danger("ls -la /").is_none());
         assert!(match_danger("echo hello").is_none());
+
+        let sql_lower = match_danger("drop table users");
+        assert!(sql_lower.is_some());
+        assert_eq!(sql_lower.unwrap().id, "sql-drop");
+        assert!(match_danger("DROP DATABASE prod").is_some());
+        assert!(match_danger("truncate table audit_logs").is_some());
+        assert!(match_danger("Drop Schema public").is_some());
     }
 }

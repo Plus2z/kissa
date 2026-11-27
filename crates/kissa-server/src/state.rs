@@ -1,65 +1,39 @@
 //! Global application state managing active terminal sessions.
 
+use kissa_core::manager::SessionManager;
 use kissa_core::protocol::SshTarget;
 use kissa_core::session::{Session, SessionSummary};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AppState {
-    sessions: Arc<RwLock<HashMap<String, Session>>>,
+    manager: SessionManager,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            manager: SessionManager::new(),
         }
     }
 
     pub fn get_session(&self, id: &str) -> Option<Session> {
-        self.sessions.read().unwrap().get(id).cloned()
+        self.manager.get_session(id)
     }
 
     pub fn create_session(&self, ssh_target: Option<SshTarget>) -> Result<Session, anyhow::Error> {
-        let sessions_clone = Arc::clone(&self.sessions);
-        let session = Session::new(ssh_target, move |sid| {
-            sessions_clone.write().unwrap().remove(&sid);
-        })?;
-        self.sessions
-            .write()
-            .unwrap()
-            .insert(session.id.clone(), session.clone());
-        Ok(session)
+        self.manager.create_session(ssh_target)
     }
 
     pub fn dispose_session(&self, id: &str) -> bool {
-        let session = self.sessions.write().unwrap().remove(id);
-        if let Some(s) = session {
-            s.dispose();
-            true
-        } else {
-            false
-        }
+        self.manager.dispose_session(id)
     }
 
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let mut list: Vec<SessionSummary> = self
-            .sessions
-            .read()
-            .unwrap()
-            .values()
-            .map(|s| s.summary())
-            .collect();
-        list.sort_by_key(|b| std::cmp::Reverse(b.last_active_at));
-        list
+        self.manager.list_sessions()
     }
 
     pub fn shutdown_all(&self) {
-        let mut map = self.sessions.write().unwrap();
-        for (_, session) in map.drain() {
-            session.dispose();
-        }
+        self.manager.shutdown_all();
     }
 }
 

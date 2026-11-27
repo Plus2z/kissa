@@ -101,10 +101,42 @@ pub enum AnnotatorEvent {
     },
     #[serde(rename = "inject_stdin")]
     InjectStdin { data: String },
+    #[serde(rename = "prompt_ready")]
+    PromptReady,
 }
 
 const MAX_OUTPUT_CHARS: usize = 200_000;
+const MAX_RAW_OUT_BUF_BYTES: usize = 512 * 1024;
 const INPUT_SILENCE_MS: i64 = 600;
+
+pub fn truncate_utf8(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+fn append_capped_output(buf: &mut String, truncated: &mut bool, text: &str) {
+    if *truncated || text.is_empty() {
+        return;
+    }
+    let remaining = MAX_RAW_OUT_BUF_BYTES.saturating_sub(buf.len());
+    if text.len() <= remaining {
+        buf.push_str(text);
+    } else {
+        let mut take = remaining;
+        while take > 0 && !text.is_char_boundary(take) {
+            take -= 1;
+        }
+        buf.push_str(&text[..take]);
+        *truncated = true;
+    }
+}
 
 static OSC133_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\]133;(A|B|C|D)(?:;([^\x07\x1b]*))?(?:\x07|\x1b\\)").unwrap());
@@ -146,6 +178,7 @@ struct NestedFrame {
     active_cmd_id: Option<String>,
     active_cmd_started_at: i64,
     out_buf: String,
+    out_truncated: bool,
     line_buf: String,
     stage: FrameStage,
 }
@@ -157,6 +190,7 @@ pub struct Osc133State<F: FnMut(AnnotatorEvent)> {
     last_cwd: Option<String>,
     echo_buf: String,
     out_buf: String,
+    out_truncated: bool,
     out_dirty: bool,
     command_id: Option<String>,
     started_at: i64,
@@ -190,6 +224,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             last_cwd: None,
             echo_buf: String::new(),
             out_buf: String::new(),
+            out_truncated: false,
             out_dirty: false,
             command_id: None,
             started_at: 0,
@@ -504,8 +539,12 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                 }
             }
             "B" => {
+                let should_emit = self.phase != Phase::Echo;
                 self.phase = Phase::Echo;
                 self.echo_buf.clear();
+                if should_emit {
+                    (self.on_event)(AnnotatorEvent::PromptReady);
+                }
             }
             "C" => {
                 self.flush_output(true);
@@ -523,6 +562,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                 self.echo_buf.clear();
                 self.phase = Phase::Output;
                 self.out_buf.clear();
+                self.out_truncated = false;
                 self.awaiting = false;
                 self.last_data_at = chrono::Utc::now().timestamp_millis();
                 self.last_command_text = text.clone();
@@ -593,6 +633,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             active_cmd_id: None,
             active_cmd_started_at: 0,
             out_buf: String::new(),
+            out_truncated: false,
             line_buf: String::new(),
             stage: FrameStage::Pre,
         };
@@ -662,8 +703,11 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                             return (need_grace, need_sentinel, sentinel_token);
                         }
                         FrameMode::Passthrough => {
-                            self.out_buf.push_str(text);
-                            self.out_dirty = true;
+                            let was_truncated = self.out_truncated;
+                            append_capped_output(&mut self.out_buf, &mut self.out_truncated, text);
+                            if !was_truncated {
+                                self.out_dirty = true;
+                            }
                             self.last_data_at = chrono::Utc::now().timestamp_millis();
                             return (need_grace, need_sentinel, sentinel_token);
                         }
@@ -676,8 +720,11 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                         FrameMode::Osc133 => {}
                     }
                 }
-                self.out_buf.push_str(text);
-                self.out_dirty = true;
+                let was_truncated = self.out_truncated;
+                append_capped_output(&mut self.out_buf, &mut self.out_truncated, text);
+                if !was_truncated {
+                    self.out_dirty = true;
+                }
                 self.last_data_at = chrono::Utc::now().timestamp_millis();
             }
             Phase::Prompt => {}
@@ -688,8 +735,11 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
 
     fn handle_probing_output(&mut self, frame_idx: usize, text: &str) -> (bool, bool, String) {
         self.nested_stack[frame_idx].line_buf.push_str(text);
-        self.out_buf.push_str(text);
-        self.out_dirty = true;
+        let was_truncated = self.out_truncated;
+        append_capped_output(&mut self.out_buf, &mut self.out_truncated, text);
+        if !was_truncated {
+            self.out_dirty = true;
+        }
         self.last_data_at = chrono::Utc::now().timestamp_millis();
 
         let mut need_grace = false;
@@ -809,12 +859,15 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                             (before, exit_code, end)
                         });
                     if let Some((before, exit_code, end)) = match_info {
-                        self.nested_stack[frame_idx].line_buf.drain(..end);
+                        {
+                            let frame = &mut self.nested_stack[frame_idx];
+                            frame.line_buf.drain(..end);
 
-                        if !self.nested_stack[frame_idx].out_buf.is_empty() && !before.is_empty() {
-                            self.nested_stack[frame_idx].out_buf.push('\n');
+                            if !frame.out_buf.is_empty() && !before.is_empty() {
+                                append_capped_output(&mut frame.out_buf, &mut frame.out_truncated, "\n");
+                            }
+                            append_capped_output(&mut frame.out_buf, &mut frame.out_truncated, &before);
                         }
-                        self.nested_stack[frame_idx].out_buf.push_str(&before);
 
                         self.end_nested_command(frame_idx, exit_code);
                         self.nested_stack[frame_idx].stage = FrameStage::Idle;
@@ -828,24 +881,44 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                         continue;
                     } else {
                         if let Some(last_nl) = self.nested_stack[frame_idx].line_buf.rfind('\n') {
-                            let lines = self.nested_stack[frame_idx].line_buf[..last_nl].to_string();
-                            self.nested_stack[frame_idx].line_buf =
-                                self.nested_stack[frame_idx].line_buf[last_nl + 1..].to_string();
-                            if !self.nested_stack[frame_idx].out_buf.is_empty() && !lines.is_empty() {
-                                self.nested_stack[frame_idx].out_buf.push('\n');
-                            }
-                            self.nested_stack[frame_idx].out_buf.push_str(&lines);
-
-                            if let Some(cid) = &self.nested_stack[frame_idx].active_cmd_id {
-                                if !self.nested_stack[frame_idx].out_buf.is_empty() {
-                                    let content = render_for_annotation(
-                                        &self.nested_stack[frame_idx].out_buf,
-                                    );
-                                    (self.on_event)(AnnotatorEvent::Output {
-                                        command_id: cid.clone(),
-                                        content,
-                                    });
+                            let output_to_emit = {
+                                let frame = &mut self.nested_stack[frame_idx];
+                                let lines = frame.line_buf[..last_nl].to_string();
+                                frame.line_buf = frame.line_buf[last_nl + 1..].to_string();
+                                let was_truncated = frame.out_truncated;
+                                if !frame.out_buf.is_empty() && !lines.is_empty() {
+                                    append_capped_output(&mut frame.out_buf, &mut frame.out_truncated, "\n");
                                 }
+                                append_capped_output(&mut frame.out_buf, &mut frame.out_truncated, &lines);
+
+                                if !was_truncated {
+                                    if let Some(cid) = &frame.active_cmd_id {
+                                        if !frame.out_buf.is_empty() {
+                                            let mut content = render_for_annotation(&frame.out_buf);
+                                            let truncated =
+                                                truncate_utf8(&mut content, MAX_OUTPUT_CHARS) || frame.out_truncated;
+                                            let text = if truncated {
+                                                format!("{}\n…[输出超长,已截断]", content)
+                                            } else {
+                                                content
+                                            };
+                                            Some((cid.clone(), text))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some((command_id, content)) = output_to_emit {
+                                (self.on_event)(AnnotatorEvent::Output {
+                                    command_id,
+                                    content,
+                                });
                             }
                         }
                         break;
@@ -865,6 +938,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
         frame.active_cmd_id = Some(cid.clone());
         frame.active_cmd_started_at = now;
         frame.out_buf.clear();
+        frame.out_truncated = false;
 
         (self.on_event)(AnnotatorEvent::CommandStart {
             command_id: cid,
@@ -880,11 +954,17 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             return;
         };
 
-        let content = render_for_annotation(&frame.out_buf);
-        if !content.is_empty() {
+        let mut content = render_for_annotation(&frame.out_buf);
+        let truncated = truncate_utf8(&mut content, MAX_OUTPUT_CHARS) || frame.out_truncated;
+        if !content.is_empty() || truncated {
+            let text = if truncated {
+                format!("{}\n…[输出超长,已截断]", content)
+            } else {
+                content
+            };
             (self.on_event)(AnnotatorEvent::Output {
                 command_id: cid.clone(),
-                content,
+                content: text,
             });
         }
 
@@ -896,6 +976,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
         });
 
         frame.out_buf.clear();
+        frame.out_truncated = false;
     }
 
     fn end_awaiting(&mut self) {
@@ -910,7 +991,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
     }
 
     fn detect_structured(&mut self, command_id: &str) {
-        if self.out_buf.is_empty() {
+        if self.out_buf.is_empty() || self.out_truncated {
             return;
         }
         let rendered = render_for_annotation(&self.out_buf);
@@ -955,11 +1036,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
         self.last_flush = now;
         self.out_dirty = false;
         let mut content = render_for_annotation(&self.out_buf);
-        let mut truncated = false;
-        if content.len() > MAX_OUTPUT_CHARS {
-            content.truncate(MAX_OUTPUT_CHARS);
-            truncated = true;
-        }
+        let truncated = truncate_utf8(&mut content, MAX_OUTPUT_CHARS) || self.out_truncated;
         let text = if truncated {
             format!("{}\n…[输出超长,已截断]", content)
         } else {
@@ -1099,5 +1176,80 @@ mod tests {
         // Wait for tokio to schedule the runner and process None from rx
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(closed_flag.load(Ordering::SeqCst), "Actor should be terminated after drop");
+    }
+
+    #[test]
+    fn test_truncate_utf8_multibyte_boundary() {
+        let mut ascii = "hello".to_string();
+        assert!(!truncate_utf8(&mut ascii, 5));
+        assert_eq!(ascii, "hello");
+        assert!(truncate_utf8(&mut ascii, 3));
+        assert_eq!(ascii, "hel");
+
+        // 3-byte UTF-8 Chinese characters ("你好世界" = 12 bytes)
+        let mut zh = "你好世界".to_string();
+        assert!(truncate_utf8(&mut zh, 5));
+        assert_eq!(zh, "你");
+
+        let mut zh2 = "你好世界".to_string();
+        assert!(truncate_utf8(&mut zh2, 2));
+        assert_eq!(zh2, "");
+
+        // 4-byte UTF-8 emojis ("🚀🎉" = 8 bytes)
+        let mut emoji = "🚀🎉".to_string();
+        assert!(truncate_utf8(&mut emoji, 5));
+        assert_eq!(emoji, "🚀");
+
+        let mut emoji2 = "🚀🎉".to_string();
+        assert!(truncate_utf8(&mut emoji2, 0));
+        assert_eq!(emoji2, "");
+    }
+
+    #[test]
+    fn test_out_buf_cap_and_skip_structured() {
+        let mut events = Vec::new();
+        {
+            let mut state = Osc133State::new(|ev| events.push(ev), None);
+            state.write("\x1b]133;A;/tmp\x07\x1b]133;B\x07cat big.json\x1b]133;C\x07");
+
+            // Push > MAX_RAW_OUT_BUF_BYTES of multi-byte UTF-8 JSON-like data
+            state.write("{\"k\":\"");
+            let chunk = "中".repeat(20_000); // 60,000 bytes per chunk
+            for _ in 0..10 {
+                state.write(&chunk);
+            }
+            state.write("\"}");
+            assert!(state.out_buf.len() <= MAX_RAW_OUT_BUF_BYTES);
+            assert!(state.out_truncated);
+
+            state.write("\x1b]133;D;0\x07");
+        }
+
+        let has_trunc_notice = events.iter().any(|e| {
+            matches!(e, AnnotatorEvent::Output { content, .. } if content.contains("输出超长,已截断"))
+        });
+        assert!(has_trunc_notice, "Expected truncation notice in Output event");
+
+        let has_structured = events
+            .iter()
+            .any(|e| matches!(e, AnnotatorEvent::Structured { .. }));
+        assert!(!has_structured, "Structured detection must be skipped when truncated");
+    }
+
+    #[test]
+    fn test_prompt_ready_emitted_once_per_prompt() {
+        let mut events = Vec::new();
+        {
+            let mut state = Osc133State::new(|ev| events.push(ev), None);
+            state.write("\x1b]133;A;/tmp\x07\x1b]133;B\x07\x1b]133;B\x07");
+            state.write("echo hi\x1b]133;C\x07hi\n\x1b]133;D;0\x07");
+            state.write("\x1b]133;A;/tmp\x07\x1b]133;B\x07");
+        }
+
+        let prompt_ready_count = events
+            .iter()
+            .filter(|e| matches!(e, AnnotatorEvent::PromptReady))
+            .count();
+        assert_eq!(prompt_ready_count, 2);
     }
 }

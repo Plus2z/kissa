@@ -16,7 +16,7 @@ import { useStore } from './store'
 import { truthLayer } from './truth/layer'
 import { hydrateSettingsFromServer } from './settings'
 import type { ClientMessage, ServerMessage, DangerRule } from './protocol'
-import { apiFetch, setTauriUserAvatar } from './auth'
+import { apiFetch } from './auth'
 
 const SESSION_KEY = 'kissa.session'
 const OLD_SESSION_KEY = 'liminal.session'
@@ -59,12 +59,27 @@ export function matchDangerClient(text: string): DangerRule | null {
   return null
 }
 
+function compileDangerPattern(pattern: string): RegExp | null {
+  try {
+    const inlineFlags = pattern.match(/^\(\?([ims]+)\)/)
+    if (inlineFlags) {
+      return new RegExp(pattern.slice(inlineFlags[0].length), inlineFlags[1])
+    }
+    return new RegExp(pattern)
+  } catch {
+    return null
+  }
+}
+
 async function loadDangerRules(): Promise<void> {
   try {
     const res = await apiFetch('/api/danger-rules')
     if (!res.ok) return
     const rules = (await res.json()) as DangerRule[]
-    dangerCompiled = rules.map((r) => ({ rule: r, re: new RegExp(r.pattern) }))
+    dangerCompiled = rules.flatMap((rule) => {
+      const re = compileDangerPattern(rule.pattern)
+      return re ? [{ rule, re }] : []
+    })
   } catch {
     /* 拉不到规则时前端不预检,服务端拦截兜底 */
   }
@@ -271,16 +286,5 @@ export function switchSession(id: string | null): void {
 /** 启动时从服务端取设置与危险规则 */
 export async function hydrateFromServer(): Promise<void> {
   void loadDangerRules()
-  if (typeof window !== 'undefined' && isTauri()) {
-    try {
-      const res = await apiFetch('/api/user-avatar')
-      if (res.ok) {
-        const text = await res.text()
-        setTauriUserAvatar(text)
-      }
-    } catch {
-      /* ignore */
-    }
-  }
   await hydrateSettingsFromServer()
 }

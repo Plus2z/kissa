@@ -91,6 +91,8 @@ pub enum ServerMessage {
         command_id: String,
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
     },
     #[serde(rename = "command_end")]

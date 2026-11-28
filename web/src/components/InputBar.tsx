@@ -71,6 +71,25 @@ export function InputBar() {
   const tokenRef = useRef(0)
   const contextRef = useRef<{ text: string; cursor: number } | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  /** 当前源自已选表情包的占位符集合(避免拦截正常的 ${VAR} 或 {word} 命令) */
+  const activePlaceholdersRef = useRef<Set<string>>(new Set())
+
+  const findActivePlaceholder = (
+    text: string,
+  ): { name: string; start: number; end: number } | null => {
+    const active = activePlaceholdersRef.current
+    if (active.size === 0) return null
+    const re = /\{([a-zA-Z0-9_-]+)\}/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > 0 && text[m.index - 1] === '$') continue
+      const name = m[1]
+      if (name && active.has(name)) {
+        return { name, start: m.index, end: m.index + m[0].length }
+      }
+    }
+    return null
+  }
 
   // 历史命令回溯状态
   const historyRef = useRef<string[]>([])
@@ -92,6 +111,8 @@ export function InputBar() {
     const handleFill = (e: Event) => {
       const custom = e as CustomEvent<{ text: string }>
       if (custom.detail?.text) {
+        activePlaceholdersRef.current.clear()
+        setStickerPlaceholderErr(null)
         setValue(custom.detail.text)
         historyIdxRef.current = -1
         inputRef.current?.focus()
@@ -257,23 +278,21 @@ export function InputBar() {
     const text = overrideText !== undefined ? overrideText : value
     if (!text.trim()) return
 
-    // 占位符残留检测
-    const placeholderMatch = /\{([a-zA-Z0-9_-]+)\}/.exec(text)
-    if (placeholderMatch && placeholderMatch.index !== undefined) {
-      setStickerPlaceholderErr(tr.stickerPlaceholderMissing(placeholderMatch[1]))
+    // 占位符残留检测(仅校验当前表情包模板激活的参数占位符)
+    const placeholderMatch = findActivePlaceholder(text)
+    if (placeholderMatch) {
+      setStickerPlaceholderErr(tr.stickerPlaceholderMissing(placeholderMatch.name))
       requestAnimationFrame(() => {
         const el = inputRef.current
         if (el) {
           el.focus()
-          el.setSelectionRange(
-            placeholderMatch.index,
-            placeholderMatch.index + placeholderMatch[0].length,
-          )
+          el.setSelectionRange(placeholderMatch.start, placeholderMatch.end)
         }
       })
       return
     }
     setStickerPlaceholderErr(null)
+    activePlaceholdersRef.current.clear()
 
     // 记录到历史
     if (!text.startsWith('/')) {
@@ -333,18 +352,20 @@ export function InputBar() {
     })
 
     if (params.length > 0) {
+      activePlaceholdersRef.current = new Set(params.map((p) => p.name))
       setValue(rawTemplate)
       historyIdxRef.current = -1
       requestAnimationFrame(() => {
         const el = inputRef.current
         if (!el) return
         el.focus()
-        const m = /\{([a-zA-Z0-9_-]+)\}/.exec(rawTemplate)
-        if (m && m.index !== undefined) {
-          el.setSelectionRange(m.index, m.index + m[0].length)
+        const first = findActivePlaceholder(rawTemplate)
+        if (first) {
+          el.setSelectionRange(first.start, first.end)
         }
       })
     } else {
+      activePlaceholdersRef.current.clear()
       if (stickerSettings.clickToSendWithoutParams && !st.isDangerous && !running) {
         setValue(rawTemplate)
         setTimeout(() => {
@@ -377,15 +398,25 @@ export function InputBar() {
       return
     }
 
-    // 如果存在占位符，Tab 键用于在占位符之间循环跳转
-    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && (!comp || comp.items.length === 0)) {
+    // 如果存在活跃的表情包占位符，Tab 键用于在占位符之间循环跳转
+    if (
+      e.key === 'Tab' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      (!comp || comp.items.length === 0) &&
+      activePlaceholdersRef.current.size > 0
+    ) {
       const el = inputRef.current
       if (el) {
         const matches: Array<{ start: number; end: number }> = []
         const re = /\{([a-zA-Z0-9_-]+)\}/g
         let m: RegExpExecArray | null
         while ((m = re.exec(value)) !== null) {
-          matches.push({ start: m.index, end: m.index + m[0].length })
+          if (m.index > 0 && value[m.index - 1] === '$') continue
+          if (m[1] && activePlaceholdersRef.current.has(m[1])) {
+            matches.push({ start: m.index, end: m.index + m[0].length })
+          }
         }
 
         if (matches.length > 0) {
@@ -441,6 +472,7 @@ export function InputBar() {
             historyIdxRef.current++
           }
           const targetCmd = history[history.length - 1 - historyIdxRef.current]!
+          activePlaceholdersRef.current.clear()
           setValue(targetCmd)
           requestAnimationFrame(() => {
             inputRef.current?.setSelectionRange(targetCmd.length, targetCmd.length)
@@ -451,6 +483,7 @@ export function InputBar() {
         const history = historyRef.current
         if (historyIdxRef.current !== -1) {
           e.preventDefault()
+          activePlaceholdersRef.current.clear()
           if (historyIdxRef.current > 0) {
             historyIdxRef.current--
             const targetCmd = history[history.length - 1 - historyIdxRef.current]!
@@ -624,7 +657,11 @@ export function InputBar() {
             ref={inputRef}
             value={value}
             onChange={(e) => {
-              setValue(e.target.value)
+              const nextVal = e.target.value
+              if (!nextVal.trim()) {
+                activePlaceholdersRef.current.clear()
+              }
+              setValue(nextVal)
               historyIdxRef.current = -1
               setComp(null)
               setDanger(null)

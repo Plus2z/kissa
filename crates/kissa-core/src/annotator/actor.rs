@@ -8,6 +8,7 @@ use super::parser::{
     classify_prompt, is_remote_prompt, render_for_annotation, strip_ansi,
 };
 use super::programs::{invoked_program, is_pager_command, TUI_PROGRAMS};
+use super::screen::CommandScreen;
 use crate::structured::{parse_diff, parse_json};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub enum AnnotatorEvent {
         #[serde(rename = "commandId")]
         command_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<String>,
     },
     #[serde(rename = "command_end")]
     CommandEnd {
@@ -105,6 +108,17 @@ pub enum AnnotatorEvent {
 
 const MAX_OUTPUT_CHARS: usize = 200_000;
 const INPUT_SILENCE_MS: i64 = 600;
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
 
 static OSC133_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\]133;(A|B|C|D)(?:;([^\x07\x1b]*))?(?:\x07|\x1b\\)").unwrap());
@@ -179,6 +193,7 @@ pub struct Osc133State<F: FnMut(AnnotatorEvent)> {
     buf: String,
     alt_scan_pos: usize,
     fs_grace_epoch: u64,
+    command_screen: Option<CommandScreen>,
 }
 
 impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
@@ -207,6 +222,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             buf: String::new(),
             alt_scan_pos: 0,
             fs_grace_epoch: 0,
+            command_screen: None,
         }
     }
 
@@ -253,13 +269,14 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                 duration_ms: now - self.started_at,
             });
         }
+        self.command_screen = None;
     }
 
     pub fn tick(&mut self) {
         if self.phase != Phase::Output
             || self.command_id.is_none()
             || self.awaiting
-            || self.out_buf.is_empty()
+            || (self.out_buf.is_empty() && self.command_screen.is_none())
         {
             return;
         }
@@ -278,15 +295,28 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             return;
         }
 
-        let rendered = render_for_annotation(&self.out_buf);
-        if rendered.ends_with('\n') || rendered.is_empty() {
-            return;
-        }
+        let prompt_line = if let Some(screen) = &self.command_screen {
+            let line = screen.cursor_line();
+            if !line.is_empty() {
+                line
+            } else {
+                let rendered = render_for_annotation(&self.out_buf);
+                if rendered.ends_with('\n') || rendered.is_empty() {
+                    return;
+                }
+                rendered.lines().last().unwrap_or("").to_string()
+            }
+        } else {
+            let rendered = render_for_annotation(&self.out_buf);
+            if rendered.ends_with('\n') || rendered.is_empty() {
+                return;
+            }
+            rendered.lines().last().unwrap_or("").to_string()
+        };
 
-        let last_line = rendered.lines().last().unwrap_or("");
-        if let Some(mode) = classify_prompt(last_line) {
+        if let Some(mode) = classify_prompt(&prompt_line) {
             self.awaiting = true;
-            let prompt = last_line.trim().chars().take(200).collect::<String>();
+            let prompt = prompt_line.trim().chars().take(200).collect::<String>();
             (self.on_event)(AnnotatorEvent::InputRequest {
                 command_id: self.command_id.clone().unwrap(),
                 mode: mode.to_string(),
@@ -523,6 +553,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                 self.echo_buf.clear();
                 self.phase = Phase::Output;
                 self.out_buf.clear();
+                self.command_screen = Some(CommandScreen::new(24, 100));
                 self.awaiting = false;
                 self.last_data_at = chrono::Utc::now().timestamp_millis();
                 self.last_command_text = text.clone();
@@ -560,6 +591,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                     }
                 }
                 self.flush_output(true);
+                self.command_screen = None;
                 self.alt_screen = false;
                 self.tui_listed = false;
                 self.emit_fullscreen_edge(true);
@@ -662,6 +694,12 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                             return (need_grace, need_sentinel, sentinel_token);
                         }
                         FrameMode::Passthrough => {
+                            if self.command_screen.is_none() && self.command_id.is_some() {
+                                self.command_screen = Some(CommandScreen::new(24, 100));
+                            }
+                            if let Some(screen) = &mut self.command_screen {
+                                screen.process(text.as_bytes());
+                            }
                             self.out_buf.push_str(text);
                             self.out_dirty = true;
                             self.last_data_at = chrono::Utc::now().timestamp_millis();
@@ -676,6 +714,12 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                         FrameMode::Osc133 => {}
                     }
                 }
+                if self.command_screen.is_none() && self.command_id.is_some() {
+                    self.command_screen = Some(CommandScreen::new(24, 100));
+                }
+                if let Some(screen) = &mut self.command_screen {
+                    screen.process(text.as_bytes());
+                }
                 self.out_buf.push_str(text);
                 self.out_dirty = true;
                 self.last_data_at = chrono::Utc::now().timestamp_millis();
@@ -687,6 +731,9 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
     }
 
     fn handle_probing_output(&mut self, frame_idx: usize, text: &str) -> (bool, bool, String) {
+        if let Some(screen) = &mut self.command_screen {
+            screen.process(text.as_bytes());
+        }
         self.nested_stack[frame_idx].line_buf.push_str(text);
         self.out_buf.push_str(text);
         self.out_dirty = true;
@@ -844,6 +891,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
                                     (self.on_event)(AnnotatorEvent::Output {
                                         command_id: cid.clone(),
                                         content,
+                                        live: None,
                                     });
                                 }
                             }
@@ -885,6 +933,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             (self.on_event)(AnnotatorEvent::Output {
                 command_id: cid.clone(),
                 content,
+                live: None,
             });
         }
 
@@ -943,7 +992,10 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
     }
 
     fn flush_output(&mut self, force: bool) {
-        if !self.out_dirty || self.command_id.is_none() {
+        if self.command_id.is_none() {
+            return;
+        }
+        if !force && !self.out_dirty {
             return;
         }
 
@@ -954,10 +1006,25 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
 
         self.last_flush = now;
         self.out_dirty = false;
-        let mut content = render_for_annotation(&self.out_buf);
+
+        let (mut content, live) = if let Some(screen) = &mut self.command_screen {
+            if force {
+                let full = screen.flush_final();
+                (full, None)
+            } else {
+                let committed = screen.committed_text();
+                let live = screen.live_text();
+                (committed, live)
+            }
+        } else {
+            let content = render_for_annotation(&self.out_buf);
+            (content, None)
+        };
+
         let mut truncated = false;
         if content.len() > MAX_OUTPUT_CHARS {
-            content.truncate(MAX_OUTPUT_CHARS);
+            let end = floor_char_boundary(&content, MAX_OUTPUT_CHARS);
+            content.truncate(end);
             truncated = true;
         }
         let text = if truncated {
@@ -970,6 +1037,7 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             (self.on_event)(AnnotatorEvent::Output {
                 command_id: cid.clone(),
                 content: text,
+                live,
             });
         }
     }

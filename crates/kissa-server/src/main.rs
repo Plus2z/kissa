@@ -6,7 +6,7 @@ mod state;
 mod ws;
 
 use auth::auth_middleware;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get};
@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 #[tokio::main]
@@ -33,6 +33,8 @@ async fn main() -> Result<(), anyhow::Error> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7788);
+    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
+    let (auth_token, auto_generated) = auth::init_auth_token(addr.ip().is_loopback());
 
     let state = AppState::new();
 
@@ -53,6 +55,33 @@ async fn main() -> Result<(), anyhow::Error> {
     if let Some(ref dist) = dist_found {
         tracing::info!("Serving static files from {}", dist.display());
     }
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            |origin: &HeaderValue, parts: &axum::http::request::Parts| {
+                let Ok(origin_str) = origin.to_str() else {
+                    return false;
+                };
+                let host_header = parts
+                    .headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok());
+                auth::is_origin_allowed(origin_str, host_header)
+            },
+        ))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-kissa-token"),
+            HeaderName::from_static("x-liminal-token"),
+        ]);
 
     let dist_for_fallback = dist_found.clone();
     let app = Router::new()
@@ -105,10 +134,22 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         })
         .layer(middleware::from_fn(auth_middleware))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state.clone());
-    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
+
     tracing::info!("kissa-server listening on ws://{}:{}/ws", host, port);
+    if auto_generated {
+        tracing::warn!(
+            "Non-loopback bind without KISSA_AUTH_TOKEN; generated ephemeral auth token. Access via http://{}:{}/?token={}",
+            host,
+            port,
+            auth_token
+        );
+    } else if auth_token.is_empty() {
+        tracing::info!(
+            "Loopback mode with same-origin enforcement; set KISSA_AUTH_TOKEN before exposing externally."
+        );
+    }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let state_for_shutdown = state.clone();

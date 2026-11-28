@@ -22,3 +22,4 @@ tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
 futures-util = "0.3"
 http = "1"
 subtle = "2.6"
+rand = { workspace = true }

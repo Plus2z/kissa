@@ -92,7 +92,7 @@ impl Session {
         let mut pending_ssh_cmd = None;
         let mut pending_cmd_text = None;
         if let Some(ref target) = ssh_target_opt {
-            let cmd = build_ssh_command(target);
+            let cmd = build_ssh_command(target).map_err(|e| anyhow::anyhow!(e))?;
             pending_ssh_cmd = Some(cmd.clone());
             pending_cmd_text = Some(cmd);
         }
@@ -288,8 +288,8 @@ impl Session {
                     Self::send_internal(inner, ServerMessage::SshTargetMsg { target: Some(target), seq: None });
                 }
             }
-            AnnotatorEvent::Output { command_id, content } => {
-                Self::send_internal(inner, ServerMessage::Output { command_id, content, seq: None });
+            AnnotatorEvent::Output { command_id, content, live } => {
+                Self::send_internal(inner, ServerMessage::Output { command_id, content, live, seq: None });
             }
             AnnotatorEvent::CommandEnd { command_id, exit_code, duration_ms } => {
                 Self::send_internal(

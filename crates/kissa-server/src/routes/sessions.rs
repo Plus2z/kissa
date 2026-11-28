@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kissa_core::protocol::SshTarget;
-use kissa_core::ssh::{parse_ssh_target, record_ssh_host};
+use kissa_core::ssh::{parse_ssh_target, record_ssh_host, validate_ssh_target};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -43,7 +43,7 @@ pub async fn post_session(
         let mut ssh_target: Option<SshTarget> = None;
         if let Some(host) = body.host.filter(|h| !h.trim().is_empty()) {
             ssh_target = Some(SshTarget {
-                user: body.user.unwrap_or_default(),
+                user: body.user.unwrap_or_default().trim().to_string(),
                 host: host.trim().to_string(),
                 port: body.port.unwrap_or(22),
             });
@@ -58,6 +58,14 @@ pub async fn post_session(
             )
                 .into_response();
         };
+
+        if let Err(msg) = validate_ssh_target(&target) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
 
         record_ssh_host(&target);
         match state.create_session(Some(target)) {

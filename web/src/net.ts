@@ -214,9 +214,18 @@ export interface SshTargetInput {
 export function parseSshTargetInput(input: string): SshTargetInput | null {
   const m = input
     .trim()
-    .match(/^(?:([^@\s]+)@)?([^@\s:]+)(?::(\d+))?(?:\s+-p\s+(\d+))?$/)
+    .match(
+      /^(?:([A-Za-z0-9._][A-Za-z0-9._-]*)@)?([A-Za-z0-9._][A-Za-z0-9._-]*)(?::(\d+))?(?:\s+-p\s+(\d+))?$/,
+    )
   if (!m || !m[2]) return null
-  return { user: m[1] ?? '', host: m[2]!, port: Number(m[3] ?? m[4] ?? 22) || 22 }
+  if (m[3] !== undefined && m[4] !== undefined) return null
+  const rawPort = m[3] ?? m[4]
+  let port = 22
+  if (rawPort !== undefined) {
+    port = Number(rawPort)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  }
+  return { user: m[1] ?? '', host: m[2], port }
 }
 
 /** 新建 SSH 会话(服务端解析目标并自动执行 ssh;同时记录历史) */

@@ -1,8 +1,10 @@
 //! WebSocket /ws endpoint matching server/src/index.ts.
 
+use crate::auth::check_origin_headers;
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use kissa_core::danger::match_danger;
@@ -11,7 +13,14 @@ use kissa_core::session::Session;
 use tokio::sync::mpsc;
 
 
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if let Err(resp) = check_origin_headers(&headers) {
+        return *resp;
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 

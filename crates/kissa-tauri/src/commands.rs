@@ -233,7 +233,7 @@ pub fn create_ssh_session(
 ) -> Result<SessionSummary, String> {
     let ssh_target = if let Some(host) = target.host.filter(|h| !h.trim().is_empty()) {
         SshTarget {
-            user: target.user.unwrap_or_default(),
+            user: target.user.unwrap_or_default().trim().to_string(),
             host: host.trim().to_string(),
             port: target.port.unwrap_or(22),
         }
@@ -243,6 +243,7 @@ pub fn create_ssh_session(
     } else {
         return Err("Missing host or target".to_string());
     };
+    kissa_core::ssh::validate_ssh_target(&ssh_target)?;
     kissa_core::ssh::record_ssh_host(&ssh_target);
 
     let s = state.create_session(Some(ssh_target)).map_err(|e| e.to_string())?;
@@ -261,13 +262,14 @@ pub fn list_ssh_hosts() -> Vec<SshHost> {
 }
 
 #[tauri::command]
-pub fn record_ssh_host(host: SshHostInput) -> Vec<SshHost> {
+pub fn record_ssh_host(host: SshHostInput) -> Result<Vec<SshHost>, String> {
     let target = SshTarget {
-        user: host.user.unwrap_or_default(),
-        host: host.host,
+        user: host.user.unwrap_or_default().trim().to_string(),
+        host: host.host.trim().to_string(),
         port: host.port.unwrap_or(22),
     };
-    kissa_core::ssh::record_ssh_host(&target)
+    kissa_core::ssh::validate_ssh_target(&target)?;
+    Ok(kissa_core::ssh::record_ssh_host(&target))
 }
 
 #[tauri::command]

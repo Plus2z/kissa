@@ -42,6 +42,8 @@ export interface ChatMessage {
   /** 命令关联的专属完成态图标 */
   stickerSuccessIcon?: string
   stickerFailureIcon?: string
+  /** 活跃刷新区文本 (运行中原地替换，DOM 节点恒定) */
+  live?: string
 }
 
 export interface PendingStickerMeta {
@@ -254,7 +256,7 @@ export const useStore = create<AppState>()((set) => ({
         set((s) => ({
           messages: s.messages.map((m) => {
             if (m.commandId !== msg.commandId || m.kind !== 'output') return m
-            const next = { ...m, content: msg.content }
+            const next: ChatMessage = { ...m, content: msg.content, live: msg.live }
             // 自动折叠只在非分页长文本气泡且跨过阈值时置一次 true;用户手动展开/折叠优先于后续增长
             if (m.collapsed === undefined && lines > COLLAPSE_THRESHOLD && !m.isPager) {
               next.collapsed = true
@@ -270,7 +272,7 @@ export const useStore = create<AppState>()((set) => ({
         set((s) => ({
           messages: s.messages.map((m) =>
             m.commandId === msg.commandId && m.kind === 'output'
-              ? { ...m, status, exitCode: msg.exitCode, durationMs: msg.durationMs }
+              ? { ...m, status, exitCode: msg.exitCode, durationMs: msg.durationMs, live: undefined }
               : m,
           ),
           inputRequest:

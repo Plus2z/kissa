@@ -32,3 +32,4 @@ nix = { version = "0.29", features = ["signal", "process", "hostname"] }
 chrono = "0.4"
 
 rand = "0.8"
+vt100 = "0.16.2"

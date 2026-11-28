@@ -15,6 +15,33 @@ static SSH_VALUE_OPTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     opts.into_iter().collect()
 });
 
+pub fn validate_ssh_target(t: &SshTarget) -> Result<(), String> {
+    if t.port == 0 {
+        return Err("SSH 端口必须在 1-65535 之间".to_string());
+    }
+    if t.host.is_empty()
+        || t.host.len() > 255
+        || t.host.starts_with('-')
+        || !t
+            .host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err("非法 SSH 主机名".to_string());
+    }
+    if !t.user.is_empty()
+        && (t.user.len() > 128
+            || t.user.starts_with('-')
+            || !t
+                .user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        return Err("非法 SSH 用户名".to_string());
+    }
+    Ok(())
+}
+
 pub fn parse_ssh_target(cmdline: &str) -> Option<SshTarget> {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     if tokens.is_empty() || tokens[0] != "ssh" {
@@ -28,22 +55,24 @@ pub fn parse_ssh_target(cmdline: &str) -> Option<SshTarget> {
     let mut i = 1;
     while i < tokens.len() {
         let t = tokens[i];
+        if t == "--" {
+            target = tokens.get(i + 1).copied();
+            break;
+        }
         if SSH_VALUE_OPTS.contains(t) {
             if t == "-p" {
-                if let Some(next) = tokens.get(i + 1) {
-                    port = next.parse::<u16>().unwrap_or(22);
-                }
+                let next = tokens.get(i + 1)?;
+                port = next.parse::<u16>().ok()?;
             } else if t == "-l" {
-                if let Some(next) = tokens.get(i + 1) {
-                    user = next.to_string();
-                }
+                let next = tokens.get(i + 1)?;
+                user = (*next).to_string();
             }
             i += 2;
             continue;
         }
 
         if t.starts_with("-p") && t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_digit()) {
-            port = t[2..].parse::<u16>().unwrap_or(22);
+            port = t[2..].parse::<u16>().ok()?;
             i += 1;
             continue;
         }
@@ -80,11 +109,13 @@ pub fn parse_ssh_target(cmdline: &str) -> Option<SshTarget> {
         return None;
     }
 
-    Some(SshTarget {
+    let parsed = SshTarget {
         user: u,
         host: h.to_string(),
         port,
-    })
+    };
+    validate_ssh_target(&parsed).ok()?;
+    Some(parsed)
 }
 
 pub fn format_ssh_target(t: &SshTarget) -> String {
@@ -100,16 +131,17 @@ pub fn format_ssh_target(t: &SshTarget) -> String {
     }
 }
 
-pub fn build_ssh_command(t: &SshTarget) -> String {
+pub fn build_ssh_command(t: &SshTarget) -> Result<String, String> {
+    validate_ssh_target(t)?;
     let base = if !t.user.is_empty() {
         format!("{}@{}", t.user, t.host)
     } else {
         t.host.clone()
     };
     if t.port != 22 {
-        format!("ssh -p {} {}", t.port, base)
+        Ok(format!("ssh -p {} -- {}", t.port, base))
     } else {
-        format!("ssh {}", base)
+        Ok(format!("ssh -- {}", base))
     }
 }
 
@@ -251,6 +283,18 @@ mod tests {
         assert_eq!(t5.user, "admin");
         assert_eq!(t5.host, "host");
         assert_eq!(t5.port, 22);
+
+        let t6 = parse_ssh_target("ssh -p 2222 -- howard@::1").unwrap();
+        assert_eq!(t6.user, "howard");
+        assert_eq!(t6.host, "::1");
+        assert_eq!(t6.port, 2222);
+
+        // Injection payloads must be rejected
+        assert!(parse_ssh_target("ssh host;id").is_none());
+        assert!(parse_ssh_target("ssh $(id)").is_none());
+        assert!(parse_ssh_target("ssh `id`").is_none());
+        assert!(parse_ssh_target("ssh -- -oProxyCommand=id").is_none());
+        assert!(parse_ssh_target("ssh -p 0 host").is_none());
     }
 
     #[test]
@@ -261,7 +305,7 @@ mod tests {
             port: 2222,
         };
         assert_eq!(format_ssh_target(&t), "howard@server -p 2222");
-        assert_eq!(build_ssh_command(&t), "ssh -p 2222 howard@server");
+        assert_eq!(build_ssh_command(&t).unwrap(), "ssh -p 2222 -- howard@server");
 
         let t_std = SshTarget {
             user: "howard".into(),
@@ -269,6 +313,24 @@ mod tests {
             port: 22,
         };
         assert_eq!(format_ssh_target(&t_std), "howard@server");
-        assert_eq!(build_ssh_command(&t_std), "ssh howard@server");
+        assert_eq!(build_ssh_command(&t_std).unwrap(), "ssh -- howard@server");
+    }
+
+    #[test]
+    fn test_validate_and_build_rejects_injection() {
+        let bad_cases = [
+            SshTarget { user: "".into(), host: "host;id".into(), port: 22 },
+            SshTarget { user: "".into(), host: "$(id)".into(), port: 22 },
+            SshTarget { user: "".into(), host: "`id`".into(), port: 22 },
+            SshTarget { user: "".into(), host: "-oProxyCommand=id".into(), port: 22 },
+            SshTarget { user: "user;rm".into(), host: "host".into(), port: 22 },
+            SshTarget { user: "-u".into(), host: "host".into(), port: 22 },
+            SshTarget { user: "".into(), host: "host\nid".into(), port: 22 },
+            SshTarget { user: "".into(), host: "host".into(), port: 0 },
+        ];
+        for bad in bad_cases {
+            assert!(validate_ssh_target(&bad).is_err(), "Should reject {:?}", bad);
+            assert!(build_ssh_command(&bad).is_err(), "Should refuse to build {:?}", bad);
+        }
     }
 }

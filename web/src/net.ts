@@ -181,7 +181,7 @@ export interface SessionInfo {
 /** 会话重命名(终端名);改的是当前会话时本地即时生效(服务端无回执) */
 export function renameSession(sessionId: string, name: string): void {
   net.send({ type: 'rename', sessionId, name })
-  if (sessionId === loadSessionId()) {
+  if (sessionId === useStore.getState().sessionId || sessionId === loadSessionId()) {
     useStore.getState().setSessionName(name)
   }
 }

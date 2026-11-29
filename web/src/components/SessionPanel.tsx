@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   closeSession,
   createSession,
@@ -8,6 +8,7 @@ import {
   switchSession,
   type SessionInfo,
 } from '../net'
+import { useStore } from '../store'
 import { useSettings } from '../settings'
 import { t, type Language } from '../i18n'
 import { SshDialog } from './SshDialog'
@@ -28,17 +29,18 @@ function displayName(session: SessionInfo, lang: Language): string {
 function RenameInline({
   session,
   lang,
-  onDone,
+  onSave,
+  onCancel,
 }: {
   session: SessionInfo
   lang: Language
-  onDone: () => void
+  onSave: (name: string) => void
+  onCancel: () => void
 }) {
   const [value, setValue] = useState(session.name)
   const tr = t(lang)
   const commit = () => {
-    renameSession(session.id, value.trim())
-    onDone()
+    onSave(value.trim())
   }
   return (
     <div className="mt-1.5 flex items-center gap-1.5">
@@ -48,16 +50,16 @@ function RenameInline({
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') commit()
-          if (e.key === 'Escape') onDone()
+          if (e.key === 'Escape') onCancel()
         }}
         spellCheck={false}
         placeholder={tr.renamePlaceholder}
         className="font-mono-term term-fs min-w-0 flex-1 rounded-md border border-line bg-canvas px-2 py-1 text-[12px] text-ink outline-none focus:border-brand"
       />
-      <button onClick={commit} className="text-[11px] text-brand-deep hover:underline">
+      <button type="button" onClick={commit} className="text-[11px] text-brand-deep hover:underline">
         {tr.save}
       </button>
-      <button onClick={onDone} className="text-[11px] text-ink-2 hover:underline">
+      <button type="button" onClick={onCancel} className="text-[11px] text-ink-2 hover:underline">
         {tr.cancel}
       </button>
     </div>
@@ -70,7 +72,8 @@ export function SessionPanel({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [showSsh, setShowSsh] = useState(false)
-  const activeId = currentSessionId()
+  const refreshTimerRef = useRef<number | null>(null)
+  const activeId = useStore((s) => s.sessionId) ?? currentSessionId()
 
   const language = useSettings((s) => s.language)
   const tr = t(language)
@@ -86,6 +89,11 @@ export function SessionPanel({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     void refresh()
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current)
+      }
+    }
   }, [])
 
   const onNew = async () => {
@@ -179,7 +187,25 @@ export function SessionPanel({ onClose }: { onClose: () => void }) {
                 </button>
               </div>
               {renamingId === session.id && (
-                <RenameInline session={session} lang={language} onDone={() => setRenamingId(null)} />
+                <RenameInline
+                  session={session}
+                  lang={language}
+                  onSave={(nextName) => {
+                    renameSession(session.id, nextName)
+                    setSessions((prev) =>
+                      prev.map((s) => (s.id === session.id ? { ...s, name: nextName } : s)),
+                    )
+                    setRenamingId(null)
+                    if (refreshTimerRef.current !== null) {
+                      window.clearTimeout(refreshTimerRef.current)
+                    }
+                    refreshTimerRef.current = window.setTimeout(() => {
+                      refreshTimerRef.current = null
+                      void refresh()
+                    }, 120)
+                  }}
+                  onCancel={() => setRenamingId(null)}
+                />
               )}
               <div className="mt-2 flex items-center justify-between">
                 <span className="text-[10px] text-ink-2">{new Date(session.lastActiveAt).toLocaleTimeString()}</span>

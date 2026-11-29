@@ -72,6 +72,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         rows,
                         shell: actual_shell,
                         hostname: hostname.clone(),
+                        name: existing_session.name(),
                         seq: Some(0),
                     });
 
@@ -103,6 +104,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 rows,
                                 shell: actual_shell,
                                 hostname: hostname.clone(),
+                                name: new_session.name(),
                                 seq: Some(0),
                             });
 
@@ -184,6 +186,7 @@ fn ensure_session<'a>(
                     rows,
                     shell: actual_shell,
                     hostname: hostname.to_string(),
+                    name: new_session.name(),
                     seq: Some(0),
                 });
                 new_session.attach(tx.clone(), 0, false);

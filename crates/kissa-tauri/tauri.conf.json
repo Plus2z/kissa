@@ -13,11 +13,13 @@
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "main",
         "title": "Kissa",
         "width": 1080,
         "height": 760,
         "minWidth": 640,
-        "minHeight": 440
+        "minHeight": 440,
+        "dragDropEnabled": true
       }
     ],
     "security": {

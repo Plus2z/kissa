@@ -48,6 +48,7 @@ fn ensure_active_session(
             rows,
             shell: actual_shell,
             hostname: state.hostname.clone(),
+            name: new_s.name(),
             seq: Some(0),
         });
         new_s.attach(tx.clone(), 0, false);
@@ -160,6 +161,7 @@ pub async fn send_client_message(
                     rows,
                     shell: actual_shell,
                     hostname: state.hostname.clone(),
+                    name: session.name(),
                     seq: Some(0),
                 });
 

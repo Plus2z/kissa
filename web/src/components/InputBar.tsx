@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useStore, queuePendingSticker } from '../store'
@@ -56,6 +56,7 @@ export function InputBar() {
   const inputRequest = useStore((s) => s.inputRequest)
   const running = !!runningCommandId || fullscreen.active || !!inputRequest
   const [value, setValue] = useState('')
+  const [isDragging, setIsDragging] = useState(false)
   const [comp, setComp] = useState<CompState | null>(null)
   /** 危险命令待确认状态(前端预检;服务端仍是权威拦截层) */
   const [danger, setDanger] = useState<{ rule: DangerRule; text: string } | null>(null)
@@ -82,6 +83,17 @@ export function InputBar() {
   // 仅在点击带参数表情包时记录活跃占位符名,避免误拦普通 Shell 命令中的花括号语法
   const activeTemplateParamsRef = useRef<Set<string>>(new Set())
 
+  const appendDroppedPaths = (rawPaths: string[]) => {
+    const valid = rawPaths.filter((p) => typeof p === 'string' && p.length > 0)
+    if (valid.length === 0) return
+    const inserted = valid.map(quoteIfNeeded).join(' ')
+    setValue((prev) => (prev ? `${prev} ${inserted}` : inserted))
+    historyIdxRef.current = -1
+    activeTemplateParamsRef.current.clear()
+    setStickerPlaceholderErr(null)
+    inputRef.current?.focus()
+  }
+
   // 同步历史命令(仅在 commandHistory 变更时触发,避免跟随每帧输出重算)
   useEffect(() => {
     historyRef.current = [...commandHistory]
@@ -95,11 +107,15 @@ export function InputBar() {
 
     void getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (event.payload.type === 'drop' && event.payload.paths.length > 0) {
-          const inserted = event.payload.paths.map(quoteIfNeeded).join(' ')
-          setValue((prev) => (prev ? `${prev} ${inserted}` : inserted))
-          historyIdxRef.current = -1
-          inputRef.current?.focus()
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setIsDragging(true)
+        } else if (event.payload.type === 'leave') {
+          setIsDragging(false)
+        } else if (event.payload.type === 'drop') {
+          setIsDragging(false)
+          if (event.payload.paths.length > 0) {
+            appendDroppedPaths(event.payload.paths)
+          }
         }
       })
       .then((fn) => {
@@ -109,13 +125,57 @@ export function InputBar() {
           unlisten = fn
         }
       })
-      .catch(() => {
-        /* 忽略非 Tauri Webview 监听错误 */
+      .catch((err) => {
+        console.warn('Tauri drag-drop listener failed:', err)
       })
 
     return () => {
       disposed = true
       unlisten?.()
+    }
+  }, [])
+
+  // Web 浏览器模式全局文件拖拽监听
+  useEffect(() => {
+    if (typeof window === 'undefined' || isTauri()) return
+
+    const hasFiles = (e: globalThis.DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files')
+
+    const onDragEnter = (e: globalThis.DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      setIsDragging(true)
+    }
+    const onDragOver = (e: globalThis.DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      setIsDragging(true)
+    }
+    const onDragLeave = (e: globalThis.DragEvent) => {
+      if (e.relatedTarget === null) {
+        setIsDragging(false)
+      }
+    }
+    const onDrop = (e: globalThis.DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      setIsDragging(false)
+      const files = Array.from(e.dataTransfer?.files ?? [])
+      if (files.length === 0) return
+      const paths = files.map((f) => (f as File & { path?: string }).path || f.name)
+      appendDroppedPaths(paths)
+    }
+
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
     }
   }, [])
 
@@ -541,29 +601,9 @@ export function InputBar() {
     }
   }
 
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    // Tauri 桌面端由原生 onDragDropEvent 处理,此处作为浏览器模式降级
-    if (typeof window !== 'undefined' && isTauri()) return
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const paths: string[] = []
-      for (let i = 0; i < e.dataTransfer.files.length; i++) {
-        const file = e.dataTransfer.files[i] as File & { path?: string }
-        paths.push(quoteIfNeeded(file.path || file.name))
-      }
-      const inserted = paths.join(' ')
-      setValue((prev) => (prev ? prev + ' ' + inserted : inserted))
-      inputRef.current?.focus()
-    }
-  }
-
   return (
     /* 微信式底栏:白底 + 发丝线,输入框浅灰圆角,右侧圆形绿色发送钮 */
-    <footer
-      className="shrink-0 border-t border-line bg-panel p-3 sm:p-4"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={handleDrop}
-    >
+    <footer className="shrink-0 border-t border-line bg-panel p-3 sm:p-4">
       <div className="relative flex items-end gap-3">
         {/* 危险命令确认:命中规则先确认再发送;服务端会再拦一道未确认的 */}
         {danger && (
@@ -684,7 +724,12 @@ export function InputBar() {
         </div>
 
         {/* 输入框 */}
-        <div className="flex min-h-[46px] flex-1 items-center rounded-xl border border-line bg-canvas px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand relative">
+        <div
+          className={
+            'flex min-h-[46px] flex-1 items-center rounded-xl border px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand relative ' +
+            (isDragging ? 'border-brand ring-2 ring-brand/30 bg-brand-bg/30' : 'border-line bg-canvas')
+          }
+        >
           <span className="font-mono-term mr-2 text-sm text-brand-deep">❯</span>
           <input
             ref={inputRef}

@@ -178,6 +178,7 @@ export const useStore = create<AppState>()((set) => ({
         set((s) => ({
           sessionId: msg.sessionId,
           hostname: msg.hostname,
+          sessionName: msg.name ?? '',
           messages: msg.resumed
             ? s.messages
             : [

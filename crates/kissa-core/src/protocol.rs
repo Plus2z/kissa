@@ -65,6 +65,8 @@ pub enum ServerMessage {
         rows: u16,
         shell: String,
         hostname: String,
+        #[serde(default)]
+        name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
     },
@@ -285,14 +287,23 @@ mod tests {
             rows: 24,
             shell: "/bin/bash".to_string(),
             hostname: "my-host".to_string(),
+            name: "work".to_string(),
             seq: Some(0),
         };
         let s = serde_json::to_string(&ready).unwrap();
         assert!(s.contains(r#""type":"ready""#));
         assert!(s.contains(r#""sessionId":"sid-1""#));
+        assert!(s.contains(r#""name":"work""#));
         assert!(s.contains(r#""seq":0"#));
 
         let parsed: ServerMessage = serde_json::from_str(&s).unwrap();
         assert_eq!(ready, parsed);
+
+        let legacy_json = r#"{"type":"ready","sessionId":"sid-2","resumed":true,"cols":80,"rows":24,"shell":"/bin/bash","hostname":"my-host"}"#;
+        let legacy: ServerMessage = serde_json::from_str(legacy_json).unwrap();
+        match legacy {
+            ServerMessage::Ready { name, .. } => assert_eq!(name, ""),
+            _ => panic!("Expected Ready"),
+        }
     }
 }

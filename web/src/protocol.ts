@@ -17,7 +17,7 @@ export interface SshTarget {
 }
 
 export type ServerMessage =
-  | { type: 'ready'; sessionId: string; resumed: boolean; cols: number; rows: number; shell: string; hostname: string }
+  | { type: 'ready'; sessionId: string; resumed: boolean; cols: number; rows: number; shell: string; hostname: string; name?: string }
   | { type: 'raw'; data: string }
   | { type: 'command_start'; commandId: string; text: string; cwd: string | null; startedAt: number }
   | { type: 'output'; commandId: string; content: string }

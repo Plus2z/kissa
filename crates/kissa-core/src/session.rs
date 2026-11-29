@@ -416,6 +416,14 @@ impl Session {
         }
     }
 
+    pub fn name(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .name
+            .clone()
+    }
+
     pub fn rename(&self, name: &str) {
         let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
         in_lock.name = name.trim().to_string();

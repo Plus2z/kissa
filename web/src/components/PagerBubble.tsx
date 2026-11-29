@@ -13,17 +13,13 @@ import { net } from '../net'
 import { useSettings } from '../settings'
 import { t } from '../i18n'
 import { Avatar } from './Avatar'
-import { AnsiText } from '../ansi'
+import { AnsiText, stripAllAnsi } from '../ansi'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { copyToClipboard } from './clipboard'
 
 const PAGER_VIRTUOSO_COMPONENTS = {
   Header: () => <div className="h-3" />,
   Footer: () => <div className="h-3" />,
-}
-
-function stripAnsiText(s: string): string {
-  return s.replace(/\x1b\[[0-9;]*m/g, '')
 }
 
 function fmtDuration(ms: number): string {
@@ -72,14 +68,15 @@ export function PagerBubble({ msg }: { msg: ChatMessage }) {
   })
   const searchInputRef = useRef<HTMLInputElement>(null)
 
-  // 处理文本行
-  const rawContent = msg.content ?? ''
+  // 处理文本行(合并已提交历史与活跃视口实时内容)
+  const rawContent =
+    msg.content && msg.live ? `${msg.content}\n${msg.live}` : msg.content || msg.live || ''
   const lines = useMemo(() => {
     return rawContent.replace(/\n+$/, '').split('\n')
   }, [rawContent])
 
   const cleanLines = useMemo(() => {
-    return lines.map((l) => stripAnsiText(l))
+    return lines.map((l) => stripAllAnsi(l))
   }, [lines])
 
   // 计算全局搜索匹配项

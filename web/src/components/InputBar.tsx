@@ -356,6 +356,7 @@ export function InputBar() {
       let placeholderMatch: RegExpExecArray | null = null
       let m: RegExpExecArray | null
       while ((m = placeholderRe.exec(text)) !== null) {
+        if (m.index > 0 && text[m.index - 1] === '$') continue
         if (m[1] && activeTemplateParamsRef.current.has(m[1])) {
           placeholderMatch = m
           break
@@ -505,6 +506,7 @@ export function InputBar() {
         const re = /\{([a-zA-Z0-9_-]+)\}/g
         let m: RegExpExecArray | null
         while ((m = re.exec(value)) !== null) {
+          if (m.index > 0 && value[m.index - 1] === '$') continue
           if (m[1] && activeTemplateParamsRef.current.has(m[1])) {
             matches.push({ start: m.index, end: m.index + m[0].length })
           }

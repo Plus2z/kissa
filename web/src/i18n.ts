@@ -63,6 +63,7 @@ export const I18N = {
     collapseOutput: '折叠输出',
     expandOutput: '展开输出',
     interruptCommand: '中断执行 (Ctrl+C)',
+    liveRegion: '实时刷新区',
     collapsedMiddle: (count: number, total: number) =>
       `⋯ 中间已折叠 ${count} 行,点击展开完整输出(共 ${total} 行)`,
     submitted: (v: string) => `已提交:${v}`,
@@ -285,6 +286,7 @@ export const I18N = {
     collapseOutput: 'Collapse',
     expandOutput: 'Expand',
     interruptCommand: 'Interrupt (Ctrl+C)',
+    liveRegion: 'Live Viewport',
     collapsedMiddle: (count: number, total: number) =>
       `⋯ Folded ${count} lines in between, click to expand all (${total} lines)`,
     submitted: (v: string) => `Submitted: ${v}`,

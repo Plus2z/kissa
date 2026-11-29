@@ -32,31 +32,82 @@ function get256Color(n: number): string {
 }
 
 /**
+ * 剥离文本中的所有 ANSI 转义序列(OSC/DCS/字符集/CSI)与控制字符(保留换行与制表符)
+ */
+export function stripAllAnsi(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[PX^_][\s\S]*?\x1b\\/g, '')
+    .replace(/\x1b[()][AB012]/g, '')
+    .replace(/\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+}
+
+/**
+ * 清理非 SGR 的 ANSI 控制序列(保留 \x1b[...m 颜色/样式码),防止光标移动/清屏码漏进气泡
+ */
+function cleanNonSgrAnsi(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[PX^_][\s\S]*?\x1b\\/g, '')
+    .replace(/\x1b[()][AB012]/g, '')
+    .replace(/\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x6c\x6e-\x7e]/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, '')
+}
+
+function parseSgrParams(paramsStr: string): number[] {
+  if (paramsStr.length === 0) return [0]
+  const params: number[] = []
+  for (const seg of paramsStr.split(';')) {
+    if (!seg.includes(':')) {
+      params.push(Number(seg) || 0)
+      continue
+    }
+    const sub = seg.split(':').map((p) => Number(p) || 0)
+    const head = sub[0] ?? 0
+    if ((head === 38 || head === 48) && sub[1] === 2) {
+      if (sub.length >= 6) {
+        params.push(head, 2, sub[3]!, sub[4]!, sub[5]!)
+      } else if (sub.length >= 5) {
+        params.push(head, 2, sub[2]!, sub[3]!, sub[4]!)
+      }
+    } else if ((head === 38 || head === 48) && sub[1] === 5 && sub.length >= 3) {
+      params.push(head, 5, sub[2]!)
+    } else if (head === 4) {
+      params.push((sub[1] ?? 1) === 0 ? 24 : 4)
+    } else {
+      params.push(head)
+    }
+  }
+  return params
+}
+
+/**
  * 将包含 ANSI SGR 转义码的字符串解析为带样式的 React 节点
  */
 export function parseAnsiToReact(text: string): ReactNode[] {
-  if (!text.includes('\x1b')) {
-    return [text]
+  const cleaned = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) ? cleanNonSgrAnsi(text) : text
+  if (!cleaned.includes('\x1b')) {
+    return [cleaned]
   }
 
   const nodes: ReactNode[] = []
-  const ansiRe = /\x1b\[([0-9;]*)m/g
+  const ansiRe = /\x1b\[([0-9;:]*)m/g
   let lastIndex = 0
   let currentStyle: StyleState = {}
 
   let match: RegExpExecArray | null
   let keyIndex = 0
 
-  while ((match = ansiRe.exec(text)) !== null) {
-    const rawChunk = text.slice(lastIndex, match.index)
+  while ((match = ansiRe.exec(cleaned)) !== null) {
+    const rawChunk = cleaned.slice(lastIndex, match.index)
     if (rawChunk.length > 0) {
       nodes.push(renderStyledSpan(rawChunk, currentStyle, keyIndex++))
     }
     lastIndex = ansiRe.lastIndex
 
-    // 解析 SGR 参数
-    const paramsStr = match[1] ?? ''
-    const params = paramsStr.length === 0 ? [0] : paramsStr.split(';').map((p) => Number(p) || 0)
+    // 解析 SGR 参数(兼容分号与冒号子参数)
+    const params = parseSgrParams(match[1] ?? '')
 
     let i = 0
     while (i < params.length) {
@@ -132,7 +183,7 @@ export function parseAnsiToReact(text: string): ReactNode[] {
     }
   }
 
-  const rest = text.slice(lastIndex)
+  const rest = cleaned.slice(lastIndex)
   if (rest.length > 0) {
     nodes.push(renderStyledSpan(rest, currentStyle, keyIndex++))
   }

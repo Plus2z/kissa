@@ -334,8 +334,8 @@ impl Session {
                     Self::send_internal(inner, ServerMessage::SshTargetMsg { target: Some(target), seq: None });
                 }
             }
-            AnnotatorEvent::Output { command_id, content } => {
-                Self::send_internal(inner, ServerMessage::Output { command_id, content, seq: None });
+            AnnotatorEvent::Output { command_id, content, live } => {
+                Self::send_internal(inner, ServerMessage::Output { command_id, content, live, seq: None });
             }
             AnnotatorEvent::CommandEnd { command_id, exit_code, duration_ms } => {
                 Self::send_internal(
@@ -696,6 +696,7 @@ mod tests {
             ServerMessage::Output {
                 command_id: "cmd-1".into(),
                 content: "1\n".into(),
+                live: None,
                 seq: None,
             },
         );
@@ -704,6 +705,7 @@ mod tests {
             ServerMessage::Output {
                 command_id: "cmd-1".into(),
                 content: "1\n2\n3".into(),
+                live: None,
                 seq: None,
             },
         );
@@ -712,6 +714,7 @@ mod tests {
             ServerMessage::Output {
                 command_id: "cmd-2".into(),
                 content: "other".into(),
+                live: None,
                 seq: None,
             },
         );

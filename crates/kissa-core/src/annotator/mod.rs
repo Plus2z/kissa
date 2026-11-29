@@ -4,11 +4,13 @@ pub mod actor;
 pub mod nested;
 pub mod parser;
 pub mod programs;
+pub mod screen;
 
 pub use actor::{AnnotatorEvent, BoundaryMode, Osc133Annotator, Osc133State};
 pub use nested::{build_sentinel_injection, parse_nested_shell_command, NestedShellInfo};
 pub use parser::{clean_ansi_for_output, collapse_cr, render_for_annotation, strip_ansi};
 pub use programs::{invoked_program, is_pager_command, PAGER_PROGRAMS, TUI_PROGRAMS};
+pub use screen::CommandScreen;
 
 #[cfg(test)]
 mod tests {
@@ -323,6 +325,86 @@ mod tests {
             assert!(evs.iter().any(|e| matches!(e, AnnotatorEvent::CommandStart { .. })));
             assert!(evs.iter().any(|e| matches!(e, AnnotatorEvent::CommandEnd { .. })));
         }
+
+        annotator.close(Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_card_multiline_overwrite_flow() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        let annotator = Osc133Annotator::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        });
+
+        // 1. 命令启动
+        annotator.write("\x1b]133;A;/home\x07\x1b]133;B\x07sudo dnf update\x1b]133;C\x07");
+        annotator.write("正在移除: kernel-modules...\r\n");
+
+        // 2. 模拟第一帧进度面板
+        annotator.write("[ 3/42] kernel-modules  8% | 6.3 MiB/s\r\n[ 4/42] kernel          0% | 0.0  B/s\r\n");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 3. 模拟第二帧覆盖重绘 (光标上移2行 + 清除行)
+        annotator.write("\x1b[2A\x1b[2K[ 3/42] kernel-modules 10% | 6.3 MiB/s\r\n\x1b[2K[ 4/42] kernel        100% | 66.5 KiB/s\r\n");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 4. 命令结束
+        annotator.write("\x1b]133;D;0\x07");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let evs = events.lock().unwrap();
+            let outputs: Vec<&AnnotatorEvent> = evs
+                .iter()
+                .filter(|e| matches!(e, AnnotatorEvent::Output { .. }))
+                .collect();
+
+            assert!(!outputs.is_empty(), "Must emit output events");
+            for (idx, o) in outputs.iter().enumerate() {
+                if let AnnotatorEvent::Output { content, live, .. } = o {
+                    println!("output [{}]: content={:?}, live={:?}", idx, content, live);
+                }
+            }
+            if let Some(AnnotatorEvent::Output { content, .. }) = outputs.last() {
+                assert!(content.contains("正在移除: kernel-modules..."));
+                assert!(content.contains("kernel-modules 10%"));
+                // 核心断言：第1帧的 8% 已经被原地覆写，绝不留在最终输出中
+                assert!(!content.contains("kernel-modules  8%"));
+                assert!(content.contains("kernel        100%"));
+            } else {
+                panic!("Last output is not Output event");
+            }
+        }
+
+        annotator.close(Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_multibyte_output_truncation_no_panic() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        let annotator = Osc133Annotator::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        });
+
+        // 70,000 * 3 bytes = 210,000 bytes; 200,000 % 3 == 2 falls inside a UTF-8 char
+        let big_chinese = "你".repeat(70_000);
+        annotator.write("\x1b]133;A;/home\x07\x1b]133;B\x07cat big.txt\x1b]133;C\x07");
+        annotator.write(&big_chinese);
+        annotator.write("\r\n\x1b]133;D;0\x07");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let evs = events.lock().unwrap();
+        let out = evs.iter().rev().find_map(|e| match e {
+            AnnotatorEvent::Output { content, .. } => Some(content),
+            _ => None,
+        });
+        let content = out.expect("Must emit Output event without panicking");
+        assert!(content.contains("…[输出超长,已截断]"));
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, AnnotatorEvent::CommandEnd { exit_code: Some(0), .. })));
 
         annotator.close(Some(0));
     }

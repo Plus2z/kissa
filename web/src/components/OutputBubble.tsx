@@ -7,7 +7,7 @@ import { t, type Language } from '../i18n'
 import { useStickerStore } from '../stickers'
 import { Avatar } from './Avatar'
 import { DiffView, JsonView } from './StructuredViews'
-import { AnsiText } from '../ansi'
+import { AnsiText, stripAllAnsi } from '../ansi'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 
 import { PagerBubble } from './PagerBubble'
@@ -17,10 +17,6 @@ function fmtDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
   return `${Math.floor(ms / 60_000)}m${Math.floor((ms % 60_000) / 1000)}s`
-}
-
-function stripAnsiText(s: string): string {
-  return s.replace(/\x1b\[[0-9;]*m/g, '')
 }
 
 const COLLAPSED_HEAD_LINES = 8
@@ -123,7 +119,10 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
   const activeInput =
     msg.status === 'running' && inputRequest?.commandId === msg.commandId ? inputRequest : null
 
-  if (msg.content === '' && msg.status === 'running' && !activeInput) {
+  const hasCommitted = (msg.content ?? '').trim() !== ''
+  const hasLive = Boolean(msg.live && msg.live.trim() !== '')
+
+  if (!hasCommitted && !hasLive && msg.status === 'running' && !activeInput) {
     return (
       <div className="flex items-end gap-2.5 px-4 py-1.5">
         <Avatar cfg={termAvatar} kind="term" />
@@ -137,11 +136,13 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
 
   // 去掉尾部空行再计数/切片,保证"最后几行"是真正有内容的结尾
   const lines = (msg.content ?? '').replace(/\n+$/, '').split('\n')
-  const collapsible = lines.length > COLLAPSE_THRESHOLD
+  const collapsible = hasCommitted && lines.length > COLLAPSE_THRESHOLD
   const failed = msg.status === 'failed'
 
   const copy = async () => {
-    await copyToClipboard(stripAnsiText(msg.content ?? ''))
+    const full =
+      msg.content && msg.live ? `${msg.content}\n${msg.live}` : msg.content || msg.live || ''
+    await copyToClipboard(stripAllAnsi(full))
   }
 
   const menuItems: ContextMenuItem[] = [
@@ -284,25 +285,54 @@ export function OutputBubble({ msg }: { msg: ChatMessage }) {
           ) : (
             <JsonView data={msg.structured.data} />
           )
-        ) : msg.collapsed ? (
-          <>
-            <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 py-2 leading-[1.55] whitespace-pre-wrap">
-              <AnsiText text={lines.slice(0, COLLAPSED_HEAD_LINES).join('\n')} />
-            </pre>
-            <button
-              onClick={() => toggleCollapse(msg.id)}
-              className="mx-3.5 my-1 flex w-[calc(100%-1.75rem)] items-center gap-2 rounded-md border border-dashed border-line px-3 py-1.5 text-left text-[11px] text-ink-2 hover:border-ink-2/50 hover:text-ink"
-            >
-              {tr.collapsedMiddle(lines.length - COLLAPSED_HEAD_LINES - COLLAPSED_TAIL_LINES, lines.length)}
-            </button>
-            <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 pb-2 leading-[1.55] whitespace-pre-wrap">
-              <AnsiText text={lines.slice(-COLLAPSED_TAIL_LINES).join('\n')} />
-            </pre>
-          </>
         ) : (
-          <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 py-2 leading-[1.55] whitespace-pre-wrap">
-            <AnsiText text={lines.join('\n')} />
-          </pre>
+          <div>
+            {/* 1. 定稿历史区 (History Region) */}
+            {hasCommitted &&
+              (msg.collapsed ? (
+                <>
+                  <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 py-2 leading-[1.55] whitespace-pre-wrap">
+                    <AnsiText text={lines.slice(0, COLLAPSED_HEAD_LINES).join('\n')} />
+                  </pre>
+                  <button
+                    onClick={() => toggleCollapse(msg.id)}
+                    className="mx-3.5 my-1 flex w-[calc(100%-1.75rem)] items-center gap-2 rounded-md border border-dashed border-line px-3 py-1.5 text-left text-[11px] text-ink-2 hover:border-ink-2/50 hover:text-ink"
+                  >
+                    {tr.collapsedMiddle(lines.length - COLLAPSED_HEAD_LINES - COLLAPSED_TAIL_LINES, lines.length)}
+                  </button>
+                  <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 pb-2 leading-[1.55] whitespace-pre-wrap">
+                    <AnsiText text={lines.slice(-COLLAPSED_TAIL_LINES).join('\n')} />
+                  </pre>
+                </>
+              ) : (
+                <pre className="font-mono-term term-fs text-bubble-in-ink overflow-x-auto px-3.5 py-2 leading-[1.55] whitespace-pre-wrap">
+                  <AnsiText text={lines.join('\n')} />
+                </pre>
+              ))}
+
+            {/* 2. 活跃刷新区 (Live Viewport Region) */}
+            {hasLive && (
+              <div
+                className={
+                  'overflow-x-auto px-3.5 py-2 bg-canvas/30 ' +
+                  (hasCommitted ? 'border-t border-dashed border-line/70' : '')
+                }
+              >
+                <div className="flex items-center justify-between pb-1 select-none text-[10px] text-brand font-medium">
+                  <div className="flex items-center gap-1.5">
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-brand opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-brand"></span>
+                    </span>
+                    <span>{tr.liveRegion}</span>
+                  </div>
+                </div>
+                <pre className="font-mono-term term-fs text-bubble-in-ink leading-[1.55] whitespace-pre-wrap">
+                  <AnsiText text={msg.live!} />
+                </pre>
+              </div>
+            )}
+          </div>
         )}
 
         {/* 成功 / 报错 自定义回复表情包图片 */}

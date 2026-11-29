@@ -70,13 +70,14 @@ export function makeSvgSticker(emoji: string, bg = '#f3f4f6'): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
 }
 
-/** 自动提取模板中的 {param} 变量列表 */
+/** 自动提取模板中的 {param} 变量列表(跳过 shell 变量 ${VAR}) */
 export function extractParamsFromTemplate(template: string): StickerParam[] {
   const re = /\{([a-zA-Z0-9_-]+)\}/g
   const names = new Set<string>()
   const params: StickerParam[] = []
   let m: RegExpExecArray | null
   while ((m = re.exec(template)) !== null) {
+    if (m.index > 0 && template[m.index - 1] === '$') continue
     const name = m[1]
     if (name && !names.has(name)) {
       names.add(name)

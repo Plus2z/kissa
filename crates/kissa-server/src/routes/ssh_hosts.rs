@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kissa_core::protocol::SshTarget;
-use kissa_core::ssh::{list_ssh_hosts, record_ssh_host, remove_ssh_host};
+use kissa_core::ssh::{list_ssh_hosts, record_ssh_host, remove_ssh_host, validate_ssh_target};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -31,10 +31,18 @@ pub async fn post_ssh_host(Json(body): Json<SshHostReq>) -> Response {
     };
 
     let target = SshTarget {
-        user: body.user.unwrap_or_default(),
-        host,
+        user: body.user.unwrap_or_default().trim().to_string(),
+        host: host.trim().to_string(),
         port: body.port.unwrap_or(22),
     };
+
+    if let Err(msg) = validate_ssh_target(&target) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
 
     let list = record_ssh_host(&target);
     Json(list).into_response()

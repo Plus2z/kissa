@@ -37,6 +37,22 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     let state_for_detach = state.clone();
 
+    let mut ev_rx = state.subscribe_events();
+    let tx_events = tx.clone();
+    let ev_forward_handle = tokio::spawn(async move {
+        loop {
+            match ev_rx.recv().await {
+                Ok(msg) => {
+                    if tx_events.send(msg).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
     while let Some(Ok(msg)) = ws_receiver.next().await {
         let text = match msg {
             Message::Text(t) => t.to_string(),
@@ -159,6 +175,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             }
         }
     }
+
+    ev_forward_handle.abort();
 
     if let Some(s) = session {
         s.detach(move |sid| {

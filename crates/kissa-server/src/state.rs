@@ -1,8 +1,9 @@
 //! Global application state managing active terminal sessions.
 
 use kissa_core::manager::SessionManager;
-use kissa_core::protocol::SshTarget;
+use kissa_core::protocol::{ServerMessage, SshTarget};
 use kissa_core::session::{Session, SessionSummary};
+use tokio::sync::broadcast;
 
 #[derive(Clone, Default)]
 pub struct AppState {
@@ -16,12 +17,25 @@ impl AppState {
         }
     }
 
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerMessage> {
+        self.manager.subscribe_events()
+    }
+
     pub fn get_session(&self, id: &str) -> Option<Session> {
         self.manager.get_session(id)
     }
 
     pub fn create_session(&self, ssh_target: Option<SshTarget>) -> Result<Session, anyhow::Error> {
         self.manager.create_session(ssh_target)
+    }
+
+    pub fn create_session_with_shell(
+        &self,
+        ssh_target: Option<SshTarget>,
+        shell: Option<String>,
+    ) -> Result<Session, anyhow::Error> {
+        self.manager
+            .create_session_with_shell_and_hook(ssh_target, shell, |_| {})
     }
 
     pub fn dispose_session(&self, id: &str) -> bool {

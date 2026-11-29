@@ -7,11 +7,47 @@
  */
 
 import { create } from 'zustand'
-import type { ServerMessage, SshTarget } from './protocol'
+import type { ServerMessage, SessionSummaryData, SshTarget } from './protocol'
 import type { ConnStatus } from './transport/types'
 
 /** 超过此行数的输出气泡默认折叠 */
 const COLLAPSE_THRESHOLD = 30
+const HISTORY_STORAGE_KEY = 'kissa.history'
+const SIDEBAR_STORAGE_KEY = 'kissa.sidebarOpen'
+const HISTORY_MAX = 500
+
+function loadPersistedHistory(): string[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(-HISTORY_MAX)
+    }
+  } catch {
+    /* ignore */
+  }
+  return []
+}
+
+function savePersistedHistory(history: string[]): void {
+  try {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(-HISTORY_MAX)))
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadSidebarOpen(): boolean {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_STORAGE_KEY)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+  } catch {
+    /* ignore */
+  }
+  return typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+}
 
 function exceedsCollapseThreshold(content: string): boolean {
   let newlines = 0
@@ -26,8 +62,13 @@ function appendCommandHistory(history: string[], cmdText: string): string[] {
   if (!cmdText || !cmdText.trim()) return history
   if (history.length > 0 && history[history.length - 1] === cmdText) return history
   const idx = history.indexOf(cmdText)
-  if (idx === -1) return [...history, cmdText]
-  return [...history.slice(0, idx), ...history.slice(idx + 1), cmdText]
+  const next =
+    idx === -1
+      ? [...history, cmdText]
+      : [...history.slice(0, idx), ...history.slice(idx + 1), cmdText]
+  const capped = next.length > HISTORY_MAX ? next.slice(next.length - HISTORY_MAX) : next
+  savePersistedHistory(capped)
+  return capped
 }
 
 export type OutputStatus = 'running' | 'done' | 'failed' | 'ended'
@@ -124,10 +165,22 @@ interface AppState {
   fullscreen: { active: boolean; commandId: string | null; mode?: 'tui' | 'pager'; program?: string }
   /** 活跃的输入请求 */
   inputRequest: InputRequest | null
+  /** 全局会话列表(左侧联系人栏) */
+  sessions: SessionSummaryData[]
+  /** 后台会话未读消息计数 */
+  unreadCounts: Record<string, number>
+  /** 左侧联系人栏展开状态 */
+  sidebarOpen: boolean
   handleServer: (msg: ServerMessage) => void
   setConnStatus: (s: ConnStatus) => void
   /** 本地即时更新当前会话名(重命名后无服务端回执) */
   setSessionName: (name: string) => void
+  setSessions: (sessions: SessionSummaryData[]) => void
+  upsertSession: (summary: SessionSummaryData) => void
+  removeSession: (sessionId: string) => void
+  incrementUnread: (sessionId: string) => void
+  clearUnread: (sessionId: string) => void
+  setSidebarOpen: (open: boolean) => void
   reset: () => void
   toggleCollapse: (id: string) => void
   togglePager: (id: string) => void
@@ -170,24 +223,31 @@ export const useStore = create<AppState>()((set) => ({
   nestedTargetName: null,
   messages: [],
   runningCommandId: null,
-  commandHistory: [],
+  commandHistory: loadPersistedHistory(),
   fullscreen: { active: false, commandId: null },
   inputRequest: null,
+  sessions: [],
+  unreadCounts: {},
+  sidebarOpen: loadSidebarOpen(),
 
   handleServer: (msg) => {
     switch (msg.type) {
       case 'ready':
-        set((s) => ({
-          sessionId: msg.sessionId,
-          hostname: msg.hostname,
-          sessionName: msg.name ?? '',
-          messages: msg.resumed
-            ? s.messages
-            : [
-                ...s.messages,
-                { id: `sys-${Date.now()}`, kind: 'system', ts: Date.now(), text: `会话就绪(${msg.shell})` },
-              ],
-        }))
+        set((s) => {
+          const { [msg.sessionId]: _cleared, ...restUnread } = s.unreadCounts
+          return {
+            sessionId: msg.sessionId,
+            hostname: msg.hostname,
+            sessionName: msg.name ?? '',
+            unreadCounts: restUnread,
+            messages: msg.resumed
+              ? s.messages
+              : [
+                  ...s.messages,
+                  { id: `sys-${Date.now()}`, kind: 'system', ts: Date.now(), text: `会话就绪(${msg.shell})` },
+                ],
+          }
+        })
         break
       case 'cwd':
         set({ cwd: msg.cwd })
@@ -416,14 +476,58 @@ export const useStore = create<AppState>()((set) => ({
 
   setSessionName: (sessionName) => set({ sessionName }),
 
+  setSessions: (sessions) => set({ sessions }),
+
+  upsertSession: (summary) =>
+    set((s) => {
+      const idx = s.sessions.findIndex((item) => item.id === summary.id)
+      const next =
+        idx === -1
+          ? [summary, ...s.sessions]
+          : s.sessions.map((item, i) => (i === idx ? summary : item))
+      next.sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+      return { sessions: next }
+    }),
+
+  removeSession: (sessionId) =>
+    set((s) => {
+      const { [sessionId]: _removed, ...restUnread } = s.unreadCounts
+      return {
+        sessions: s.sessions.filter((item) => item.id !== sessionId),
+        unreadCounts: restUnread,
+      }
+    }),
+
+  incrementUnread: (sessionId) =>
+    set((s) => ({
+      unreadCounts: {
+        ...s.unreadCounts,
+        [sessionId]: (s.unreadCounts[sessionId] ?? 0) + 1,
+      },
+    })),
+
+  clearUnread: (sessionId) =>
+    set((s) => {
+      if (!(sessionId in s.unreadCounts)) return s
+      const { [sessionId]: _cleared, ...rest } = s.unreadCounts
+      return { unreadCounts: rest }
+    }),
+
+  setSidebarOpen: (sidebarOpen) => {
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarOpen))
+    } catch {
+      /* ignore */
+    }
+    set({ sidebarOpen })
+  },
+
   reset: () =>
     set({
       sessionId: null,
       messages: [],
       runningCommandId: null,
-      commandHistory: [],
       cwd: '~',
-      hostname: '',
       sessionName: '',
       sshTarget: null,
       boundaryMode: 'osc133',

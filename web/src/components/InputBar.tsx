@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useStore, queuePendingSticker } from '../store'
@@ -14,6 +14,7 @@ import {
 } from '../stickers'
 import { StickerPanel } from './StickerPanel'
 import { StickerModal } from './StickerModal'
+import { HistorySearchOverlay } from './HistorySearchOverlay'
 
 let seq = 0
 
@@ -56,8 +57,10 @@ export function InputBar() {
   const inputRequest = useStore((s) => s.inputRequest)
   const running = !!runningCommandId || fullscreen.active || !!inputRequest
   const [value, setValue] = useState('')
+  const [caretAtEnd, setCaretAtEnd] = useState(true)
   const [isDragging, setIsDragging] = useState(false)
   const [comp, setComp] = useState<CompState | null>(null)
+  const [showHistorySearch, setShowHistorySearch] = useState(false)
   /** 危险命令待确认状态(前端预检;服务端仍是权威拦截层) */
   const [danger, setDanger] = useState<{ rule: DangerRule; text: string } | null>(null)
 
@@ -71,7 +74,7 @@ export function InputBar() {
   const stickerSettings = useStickerStore((s) => s.settings)
   const recordStickerUsage = useStickerStore((s) => s.recordUsage)
 
-  const inputRef = useRef<HTMLInputElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const tokenRef = useRef(0)
   const contextRef = useRef<{ text: string; cursor: number } | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -98,6 +101,39 @@ export function InputBar() {
   useEffect(() => {
     historyRef.current = [...commandHistory]
   }, [commandHistory])
+
+  // 多行输入自动增高 (最高 180px)
+  useLayoutEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const maxHeight = 180
+    const nextHeight = Math.min(el.scrollHeight, maxHeight)
+    el.style.height = `${nextHeight}px`
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden'
+  }, [value])
+
+  const syncCaret = () => {
+    const el = inputRef.current
+    if (!el) return
+    const atEnd =
+      (el.selectionStart ?? el.value.length) === el.value.length &&
+      (el.selectionEnd ?? el.value.length) === el.value.length
+    setCaretAtEnd(atEnd)
+  }
+
+  // Fish 风格灰字幽灵联想（基于最近历史前缀匹配）
+  const ghostSuffix = useMemo(() => {
+    if (running || comp || showHistorySearch || !caretAtEnd) return ''
+    if (!value || value.includes('\n')) return ''
+    for (let i = commandHistory.length - 1; i >= 0; i--) {
+      const candidate = commandHistory[i]!
+      if (candidate !== value && !candidate.includes('\n') && candidate.startsWith(value)) {
+        return candidate.slice(value.length)
+      }
+    }
+    return ''
+  }, [commandHistory, value, running, comp, showHistorySearch, caretAtEnd])
 
   // Tauri v2 原生文件拖拽监听
   useEffect(() => {
@@ -206,15 +242,22 @@ export function InputBar() {
       }
     }
 
+    const handleOpenHistory = () => {
+      setComp(null)
+      setShowHistorySearch(true)
+    }
+
     window.addEventListener('kissa:fill-input', handleFill)
     window.addEventListener('kissa:focus-input', handleFocus)
     window.addEventListener('kissa:blur-input', handleBlur)
     window.addEventListener('kissa:save-as-sticker', handleSaveSticker)
+    window.addEventListener('kissa:open-history-search', handleOpenHistory)
     return () => {
       window.removeEventListener('kissa:fill-input', handleFill)
       window.removeEventListener('kissa:focus-input', handleFocus)
       window.removeEventListener('kissa:blur-input', handleBlur)
       window.removeEventListener('kissa:save-as-sticker', handleSaveSticker)
+      window.removeEventListener('kissa:open-history-search', handleOpenHistory)
     }
   }, [])
 
@@ -474,11 +517,19 @@ export function InputBar() {
     }
   }
 
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // Ctrl+C:运行中即中断(经典终端行为);未运行时保持浏览器默认(复制)
     if (e.ctrlKey && e.key.toLowerCase() === 'c' && running) {
       e.preventDefault()
       net.send({ type: 'stdin', data: '\x03' })
+      return
+    }
+
+    // Ctrl+R: 历史模糊检索
+    if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'r' && !running) {
+      e.preventDefault()
+      setComp(null)
+      setShowHistorySearch(true)
       return
     }
 
@@ -520,9 +571,34 @@ export function InputBar() {
             nextMatch = matches[0]!
           }
           el.setSelectionRange(nextMatch.start, nextMatch.end)
+          setCaretAtEnd(false)
           return
         }
       }
+    }
+
+    // 右箭头采纳 Fish 风格灰字幽灵补全 (Alt+→ 逐词采纳)
+    if (
+      e.key === 'ArrowRight' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      ghostSuffix &&
+      caretAtEnd
+    ) {
+      e.preventDefault()
+      let accepted = ghostSuffix
+      if (e.altKey) {
+        const m = ghostSuffix.match(/^\s*\S+/)
+        if (m) accepted = m[0]
+      }
+      const next = value + accepted
+      setValue(next)
+      setCaretAtEnd(true)
+      requestAnimationFrame(() => {
+        inputRef.current?.setSelectionRange(next.length, next.length)
+      })
+      return
     }
 
     if (comp && comp.items.length > 0) {
@@ -538,7 +614,7 @@ export function InputBar() {
         setComp({ ...comp, sel })
         return
       }
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
         if (comp.sel >= 0) {
           // 确认选中项,不立即执行命令
           e.preventDefault()
@@ -553,8 +629,15 @@ export function InputBar() {
         return
       }
     } else {
-      // 历史命令导航 (未打开 Tab 补全列表时)
-      if (e.key === 'ArrowUp' && !e.ctrlKey && !e.metaKey && !running) {
+      const el = inputRef.current
+      const selCollapsed = el ? el.selectionStart === el.selectionEnd : true
+      const posStart = el?.selectionStart ?? 0
+      const posEnd = el?.selectionEnd ?? value.length
+      const onFirstLine = selCollapsed && !value.slice(0, posStart).includes('\n')
+      const onLastLine = selCollapsed && !value.slice(posEnd).includes('\n')
+
+      // 历史命令导航 (仅光标处于首行/末行且未打开补全列表时)
+      if (e.key === 'ArrowUp' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !running && onFirstLine) {
         const history = historyRef.current
         if (history.length > 0) {
           e.preventDefault()
@@ -567,12 +650,20 @@ export function InputBar() {
           const targetCmd = history[history.length - 1 - historyIdxRef.current]!
           activeTemplateParamsRef.current.clear()
           setValue(targetCmd)
+          setCaretAtEnd(true)
           requestAnimationFrame(() => {
             inputRef.current?.setSelectionRange(targetCmd.length, targetCmd.length)
           })
           return
         }
-      } else if (e.key === 'ArrowDown' && !e.ctrlKey && !e.metaKey && !running) {
+      } else if (
+        e.key === 'ArrowDown' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !running &&
+        onLastLine
+      ) {
         const history = historyRef.current
         if (historyIdxRef.current !== -1) {
           e.preventDefault()
@@ -581,12 +672,14 @@ export function InputBar() {
             historyIdxRef.current--
             const targetCmd = history[history.length - 1 - historyIdxRef.current]!
             setValue(targetCmd)
+            setCaretAtEnd(true)
             requestAnimationFrame(() => {
               inputRef.current?.setSelectionRange(targetCmd.length, targetCmd.length)
             })
           } else {
             historyIdxRef.current = -1
             setValue(draftRef.current)
+            setCaretAtEnd(true)
           }
           return
         }
@@ -597,7 +690,11 @@ export function InputBar() {
       }
     }
 
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      if (e.shiftKey) {
+        // Shift+Enter 插入换行符，支持多行命令编写
+        return
+      }
       e.preventDefault()
       submit()
     }
@@ -632,6 +729,34 @@ export function InputBar() {
             </div>
           </div>
         )}
+        {/* Ctrl+R 模糊历史检索浮层 */}
+        {showHistorySearch && (
+          <HistorySearchOverlay
+            history={commandHistory}
+            initialQuery={value.includes('\n') ? '' : value}
+            onSelect={(cmd, execute) => {
+              setShowHistorySearch(false)
+              activeTemplateParamsRef.current.clear()
+              historyIdxRef.current = -1
+              if (execute) {
+                submit(false, cmd)
+                requestAnimationFrame(() => inputRef.current?.focus())
+              } else {
+                setValue(cmd)
+                setCaretAtEnd(true)
+                requestAnimationFrame(() => {
+                  inputRef.current?.focus()
+                  inputRef.current?.setSelectionRange(cmd.length, cmd.length)
+                })
+              }
+            }}
+            onClose={() => {
+              setShowHistorySearch(false)
+              requestAnimationFrame(() => inputRef.current?.focus())
+            }}
+          />
+        )}
+
         {/* Tab 补全候选弹层(浅色) */}
         {comp && comp.items.length > 0 && (
           <div
@@ -725,43 +850,66 @@ export function InputBar() {
           )}
         </div>
 
-        {/* 输入框 */}
+        {/* 输入框（支持多行自动增高与灰字幽灵补全） */}
         <div
           className={
-            'flex min-h-[46px] flex-1 items-center rounded-xl border px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand relative ' +
+            'flex min-h-[46px] flex-1 items-start rounded-xl border px-4 py-2.5 shadow-sm transition-all focus-within:border-brand focus-within:ring-1 focus-within:ring-brand relative ' +
             (isDragging ? 'border-brand ring-2 ring-brand/30 bg-brand-bg/30' : 'border-line bg-canvas')
           }
         >
-          <span className="font-mono-term mr-2 text-sm text-brand-deep">❯</span>
-          <input
-            ref={inputRef}
-            value={value}
-            onChange={(e) => {
-              const nextVal = e.target.value
-              if (!nextVal) {
-                activeTemplateParamsRef.current.clear()
+          <span className="font-mono-term mr-2 mt-[1px] text-sm leading-[1.5] text-brand-deep select-none">
+            ❯
+          </span>
+          <div className="relative min-w-0 flex-1">
+            {ghostSuffix && (
+              <div
+                aria-hidden="true"
+                className="font-mono-term term-fs pointer-events-none absolute inset-0 z-0 overflow-hidden whitespace-pre-wrap break-words leading-[1.5]"
+              >
+                <span className="invisible">{value}</span>
+                <span className="text-ink-2/45">{ghostSuffix}</span>
+              </div>
+            )}
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={value}
+              onChange={(e) => {
+                const nextVal = e.target.value
+                if (!nextVal) {
+                  activeTemplateParamsRef.current.clear()
+                }
+                setValue(nextVal)
+                historyIdxRef.current = -1
+                setComp(null)
+                setDanger(null)
+                if (stickerPlaceholderErr) setStickerPlaceholderErr(null)
+                syncCaret()
+              }}
+              onSelect={syncCaret}
+              onClick={syncCaret}
+              onKeyUp={syncCaret}
+              onKeyDown={onKeyDown}
+              spellCheck={false}
+              autoComplete="off"
+              disabled={connStatus !== 'ready' && connStatus !== 'connecting'}
+              placeholder={
+                connStatus === 'ready'
+                  ? running
+                    ? fullscreen.active && fullscreen.mode !== 'pager'
+                      ? tr.inputPlaceholderFullscreen
+                      : tr.inputPlaceholderRunning
+                    : tr.inputPlaceholderReady
+                  : tr.inputPlaceholderConnecting
               }
-              setValue(nextVal)
-              historyIdxRef.current = -1
-              setComp(null)
-              setDanger(null)
-              if (stickerPlaceholderErr) setStickerPlaceholderErr(null)
-            }}
-            onKeyDown={onKeyDown}
-            spellCheck={false}
-            autoComplete="off"
-            disabled={connStatus !== 'ready' && connStatus !== 'connecting'}
-            placeholder={
-              connStatus === 'ready'
-                ? running
-                  ? fullscreen.active && fullscreen.mode !== 'pager'
-                    ? tr.inputPlaceholderFullscreen
-                    : tr.inputPlaceholderRunning
-                  : tr.inputPlaceholderReady
-                : tr.inputPlaceholderConnecting
-            }
-            className="font-mono-term term-fs min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-ink-2"
-          />
+              className="font-mono-term term-fs relative z-10 m-0 block w-full resize-none border-0 bg-transparent p-0 leading-[1.5] text-ink outline-none placeholder:text-ink-2"
+            />
+          </div>
+          {ghostSuffix && (
+            <span className="ml-2 mt-[2px] hidden shrink-0 rounded bg-ink/8 px-1.5 py-0.5 text-[10px] text-ink-2 sm:inline select-none">
+              {tr.ghostHint}
+            </span>
+          )}
         </div>
 
         {/* 表情包快捷入口按钮 (移至输入框外, 与发送键并列摆放且尺寸一致 h-11 w-11) */}

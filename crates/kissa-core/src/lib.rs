@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod pty;
 pub mod sandbox;
 pub mod session;
+pub mod shell;
 pub mod ssh;
 pub mod storage;
 pub mod structured;

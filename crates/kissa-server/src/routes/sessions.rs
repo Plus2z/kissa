@@ -21,6 +21,8 @@ pub struct CreateSessionReq {
     pub host: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub shell: Option<String>,
 }
 
 pub async fn get_sessions(State(state): State<AppState>) -> Response {
@@ -37,6 +39,7 @@ pub async fn post_session(
         user: None,
         host: None,
         port: None,
+        shell: None,
     });
 
     if body.r#type.as_deref() == Some("ssh") {
@@ -68,7 +71,7 @@ pub async fn post_session(
         }
 
         record_ssh_host(&target);
-        match state.create_session(Some(target)) {
+        match state.create_session_with_shell(Some(target), body.shell) {
             Ok(session) => (StatusCode::CREATED, Json(session.summary())).into_response(),
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -77,7 +80,7 @@ pub async fn post_session(
                 .into_response(),
         }
     } else {
-        match state.create_session(None) {
+        match state.create_session_with_shell(None, body.shell) {
             Ok(session) => (StatusCode::CREATED, Json(session.summary())).into_response(),
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,

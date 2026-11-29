@@ -83,6 +83,7 @@ async fn main() -> Result<(), anyhow::Error> {
         )
         .route("/api/user-avatar", get(routes::avatar::get_user_avatar))
         .route("/api/danger-rules", get(routes::danger::get_danger))
+        .route("/api/shells", get(routes::shells::get_shells))
         .route(
             "/api/sessions",
             get(routes::sessions::get_sessions).post(routes::sessions::post_session),

@@ -1,45 +1,49 @@
 //! PTY Session management, raw ring buffer, event history, and reconnection matching sessions.ts.
 
 use crate::annotator::{AnnotatorEvent, Osc133Annotator};
-use crate::assets::RCFILE_BASH;
-use crate::completion::compute_completions;
+use crate::completion::compute_completions_for_shell;
+pub use crate::protocol::SessionSummary;
 use crate::protocol::{ServerMessage, SshTarget};
 use crate::pty::PtySession;
 use crate::sandbox::{sandbox_command, sandbox_mode_from_env, SandboxMode};
+use crate::shell::{prepare_shell_launch, resolve_shell};
 use crate::ssh::{build_ssh_command, parse_ssh_target, validate_ssh_target};
+use crate::storage::read_settings;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 const HISTORY_LIMIT: usize = 3000;
 const RAW_LIMIT: usize = 4 * 1024 * 1024;
 const IDLE_TIMEOUT_SECS: u64 = 30 * 60; // 30 minutes
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionSummary {
-    pub id: String,
-    #[serde(rename = "createdAt")]
-    pub created_at: i64,
-    #[serde(rename = "lastActiveAt")]
-    pub last_active_at: i64,
-    pub cwd: String,
-    pub connected: bool,
-    #[serde(rename = "sandboxMode")]
-    pub sandbox_mode: String,
-    pub name: String,
-    #[serde(rename = "sshTarget")]
-    pub ssh_target: Option<SshTarget>,
+#[derive(Clone)]
+struct SessionMeta {
+    id: String,
+    created_at: i64,
+    sandbox_mode: SandboxMode,
+    shell: String,
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", collected)
+    } else {
+        collected
+    }
 }
 
 struct InnerSession {
     seq: u64,
     client: Option<mpsc::UnboundedSender<ServerMessage>>,
+    event_tx: Option<broadcast::Sender<ServerMessage>>,
     history: VecDeque<ServerMessage>,
     raw_ring: VecDeque<Vec<u8>>,
     raw_bytes: usize,
@@ -50,8 +54,61 @@ struct InnerSession {
     pending_ssh_command: Option<String>,
     pending_command_text: Option<String>,
     prompt_ready_seen: bool,
+    status: String,
+    last_command: String,
+    last_preview: String,
+    last_exit_code: Option<i32>,
+    waiting_prompt: Option<String>,
     last_active_at: i64,
     closed: bool,
+}
+
+fn build_summary(meta: &SessionMeta, in_lock: &InnerSession) -> SessionSummary {
+    SessionSummary {
+        id: meta.id.clone(),
+        created_at: meta.created_at,
+        last_active_at: in_lock.last_active_at,
+        cwd: in_lock.cwd.clone(),
+        connected: in_lock.client.is_some(),
+        sandbox_mode: match meta.sandbox_mode {
+            SandboxMode::None => "none".into(),
+            SandboxMode::Bwrap => "bwrap".into(),
+        },
+        name: in_lock.name.clone(),
+        ssh_target: in_lock.ssh_target.clone(),
+        shell: meta.shell.clone(),
+        status: in_lock.status.clone(),
+        last_preview: in_lock.last_preview.clone(),
+        last_command: in_lock.last_command.clone(),
+        last_exit_code: in_lock.last_exit_code,
+        waiting_prompt: in_lock.waiting_prompt.clone(),
+    }
+}
+
+fn prepare_session_event(
+    meta: &SessionMeta,
+    in_lock: &InnerSession,
+    event: &str,
+    command: Option<String>,
+    exit_code: Option<i32>,
+    duration_ms: Option<i64>,
+    prompt: Option<String>,
+) -> Option<(broadcast::Sender<ServerMessage>, ServerMessage)> {
+    let tx = in_lock.event_tx.as_ref()?.clone();
+    let summary = build_summary(meta, in_lock);
+    Some((
+        tx,
+        ServerMessage::SessionEvent {
+            session_id: meta.id.clone(),
+            event: event.to_string(),
+            summary: Some(Box::new(summary)),
+            command,
+            exit_code,
+            duration_ms,
+            prompt,
+            seq: None,
+        },
+    ))
 }
 
 #[derive(Clone)]
@@ -72,6 +129,15 @@ impl Session {
         ssh_target_opt: Option<SshTarget>,
         on_dispose: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self, anyhow::Error> {
+        Self::new_with_options(ssh_target_opt, None, None, on_dispose)
+    }
+
+    pub fn new_with_options(
+        ssh_target_opt: Option<SshTarget>,
+        requested_shell: Option<String>,
+        event_tx: Option<broadcast::Sender<ServerMessage>>,
+        on_dispose: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, anyhow::Error> {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().timestamp_millis();
         let sandbox_mode = sandbox_mode_from_env().unwrap_or(SandboxMode::None);
@@ -87,8 +153,17 @@ impl Session {
         };
 
         let temp_dir = tempfile::Builder::new().prefix("kissa-").tempdir()?;
-        let rc_path = temp_dir.path().join("rcfile.bash");
-        fs::write(&rc_path, RCFILE_BASH)?;
+        let configured_shell = read_settings().shell;
+        let (shell_kind, shell) =
+            resolve_shell(requested_shell.as_deref(), configured_shell.as_deref());
+        let launch_plan = prepare_shell_launch(shell_kind, &shell, temp_dir.path())?;
+
+        let meta = SessionMeta {
+            id: id.clone(),
+            created_at,
+            sandbox_mode,
+            shell: shell.clone(),
+        };
 
         let mut pending_ssh_cmd = None;
         let mut pending_cmd_text = None;
@@ -103,6 +178,7 @@ impl Session {
         let inner = Arc::new(RwLock::new(InnerSession {
             seq: 0,
             client: None,
+            event_tx,
             history: VecDeque::new(),
             raw_ring: VecDeque::new(),
             raw_bytes: 0,
@@ -113,19 +189,30 @@ impl Session {
             pending_ssh_command: pending_ssh_cmd,
             pending_command_text: pending_cmd_text,
             prompt_ready_seen: false,
+            status: "idle".to_string(),
+            last_command: String::new(),
+            last_preview: String::new(),
+            last_exit_code: None,
+            waiting_prompt: None,
             last_active_at: created_at,
             closed: false,
         }));
 
         let inner_for_annotator = Arc::clone(&inner);
         let inner_for_fallback = Arc::clone(&inner);
+        let meta_for_annotator = meta.clone();
 
         let pty_ref: Arc<Mutex<Option<Arc<PtySession>>>> = Arc::new(Mutex::new(None));
         let pty_ref_for_annotator = Arc::clone(&pty_ref);
 
         let annotator = Osc133Annotator::new_with_fallback(
             move |ev| {
-                Self::handle_annotator_event(&inner_for_annotator, &pty_ref_for_annotator, ev);
+                Self::handle_annotator_event(
+                    &meta_for_annotator,
+                    &inner_for_annotator,
+                    &pty_ref_for_annotator,
+                    ev,
+                );
             },
             move || {
                 let mut in_lock = inner_for_fallback
@@ -144,24 +231,24 @@ impl Session {
         let inner_for_exit = Arc::clone(&inner);
         let annotator_for_exit = annotator.clone();
 
-        let env_shell = std::env::var("SHELL").unwrap_or_default();
-        let shell = if env_shell.ends_with("bash") && std::path::Path::new(&env_shell).exists() {
-            env_shell
-        } else if std::path::Path::new("/bin/bash").exists() {
-            "/bin/bash".to_string()
-        } else if std::path::Path::new("/usr/bin/bash").exists() {
-            "/usr/bin/bash".to_string()
-        } else {
-            "bash".to_string()
-        };
+        let launch_arg_refs: Vec<&str> = launch_plan.args.iter().map(|s| s.as_str()).collect();
         let (launch_file, launch_args) = sandbox_command(
             sandbox_mode,
-            &shell,
-            &["--rcfile", &rc_path.to_string_lossy(), "-i"],
+            &launch_plan.shell_path,
+            &launch_arg_refs,
             &initial_cwd,
             &temp_dir.path().to_string_lossy(),
         )
         .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut env_pairs: Vec<(&str, &str)> = vec![
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("CLICOLOR", "1"),
+        ];
+        for (k, v) in &launch_plan.env {
+            env_pairs.push((k.as_str(), v.as_str()));
+        }
 
         let utf8_buf = Arc::new(Mutex::new(Vec::new()));
         let utf8_buf_data = Arc::clone(&utf8_buf);
@@ -171,11 +258,7 @@ impl Session {
             &launch_file,
             &launch_args,
             &initial_cwd,
-            &[
-                ("TERM", "xterm-256color"),
-                ("COLORTERM", "truecolor"),
-                ("CLICOLOR", "1"),
-            ],
+            &env_pairs,
             80,
             24,
             move |bytes| {
@@ -302,58 +385,119 @@ impl Session {
     }
 
     fn handle_annotator_event(
+        meta: &SessionMeta,
         inner: &Arc<RwLock<InnerSession>>,
         pty_ref: &Arc<Mutex<Option<Arc<PtySession>>>>,
         ev: AnnotatorEvent,
     ) {
         match ev {
             AnnotatorEvent::Cwd { cwd } => {
-                {
+                let ev_opt = {
                     let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
                     in_lock.cwd = cwd.clone();
-                }
+                    prepare_session_event(meta, &in_lock, "updated", None, None, None, None)
+                };
                 Self::send_internal(inner, ServerMessage::Cwd { cwd, seq: None });
+                if let Some((tx, ev)) = ev_opt {
+                    let _ = tx.send(ev);
+                }
             }
             AnnotatorEvent::CommandStart { command_id, text, cwd, started_at } => {
+                let (ev_start, ev_ssh) = {
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
+                    in_lock.status = "running".to_string();
+                    in_lock.last_command = text.clone();
+                    in_lock.last_preview = format!("⏳ {}", truncate_preview(&text, 60));
+                    in_lock.waiting_prompt = None;
+                    in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+                    let ev_start = prepare_session_event(
+                        meta,
+                        &in_lock,
+                        "command_start",
+                        Some(text.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+                    let parsed_ssh = parse_ssh_target(&text);
+                    if let Some(ref target) = parsed_ssh {
+                        in_lock.ssh_target = Some(target.clone());
+                        in_lock.active_ssh_command_id = Some(command_id.clone());
+                    }
+                    let ev_ssh = if parsed_ssh.is_some() {
+                        prepare_session_event(meta, &in_lock, "updated", None, None, None, None)
+                    } else {
+                        None
+                    };
+                    (ev_start, (parsed_ssh, ev_ssh))
+                };
                 Self::send_internal(
                     inner,
                     ServerMessage::CommandStart {
-                        command_id: command_id.clone(),
-                        text: text.clone(),
+                        command_id,
+                        text,
                         cwd,
                         started_at,
                         seq: None,
                     },
                 );
-                if let Some(target) = parse_ssh_target(&text) {
-                    {
-                        let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
-                        in_lock.ssh_target = Some(target.clone());
-                        in_lock.active_ssh_command_id = Some(command_id);
-                    }
+                if let Some((tx, ev)) = ev_start {
+                    let _ = tx.send(ev);
+                }
+                if let (Some(target), ssh_ev_opt) = ev_ssh {
                     Self::send_internal(inner, ServerMessage::SshTargetMsg { target: Some(target), seq: None });
+                    if let Some((tx, ev)) = ssh_ev_opt {
+                        let _ = tx.send(ev);
+                    }
                 }
             }
             AnnotatorEvent::Output { command_id, content, live } => {
                 Self::send_internal(inner, ServerMessage::Output { command_id, content, live, seq: None });
             }
             AnnotatorEvent::CommandEnd { command_id, exit_code, duration_ms } => {
-                Self::send_internal(
-                    inner,
-                    ServerMessage::CommandEnd { command_id: command_id.clone(), exit_code, duration_ms, seq: None },
-                );
-                let should_clear_ssh = {
+                let (ev_end, should_clear_ssh) = {
                     let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
-                    if in_lock.active_ssh_command_id.as_deref() == Some(&command_id) {
+                    in_lock.waiting_prompt = None;
+                    in_lock.last_exit_code = exit_code;
+                    in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+                    let last_cmd = in_lock.last_command.clone();
+                    if let Some(code) = exit_code.filter(|&c| c != 0) {
+                        in_lock.status = "failed".to_string();
+                        in_lock.last_preview =
+                            format!("[Exit {}] {}", code, truncate_preview(&last_cmd, 50));
+                    } else {
+                        in_lock.status = "idle".to_string();
+                        in_lock.last_preview = format!("✓ {}", truncate_preview(&last_cmd, 60));
+                    }
+
+                    let cleared = if in_lock.active_ssh_command_id.as_deref() == Some(&command_id) {
                         in_lock.active_ssh_command_id = None;
                         in_lock.ssh_target = None;
                         true
                     } else {
                         false
-                    }
+                    };
+                    let ev_end = prepare_session_event(
+                        meta,
+                        &in_lock,
+                        "command_end",
+                        Some(last_cmd),
+                        exit_code,
+                        Some(duration_ms),
+                        None,
+                    );
+                    (ev_end, cleared)
                 };
+
+                Self::send_internal(
+                    inner,
+                    ServerMessage::CommandEnd { command_id, exit_code, duration_ms, seq: None },
+                );
                 if should_clear_ssh {
                     Self::send_internal(inner, ServerMessage::SshTargetMsg { target: None, seq: None });
+                }
+                if let Some((tx, ev)) = ev_end {
+                    let _ = tx.send(ev);
                 }
             }
             AnnotatorEvent::Fullscreen { command_id, status, mode, program } => {
@@ -363,13 +507,47 @@ impl Session {
                 );
             }
             AnnotatorEvent::InputRequest { command_id, mode, prompt } => {
+                let ev_opt = {
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
+                    in_lock.status = "waiting_input".to_string();
+                    in_lock.waiting_prompt = Some(prompt.clone());
+                    in_lock.last_preview = truncate_preview(&prompt, 60);
+                    in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+                    prepare_session_event(
+                        meta,
+                        &in_lock,
+                        "input_request",
+                        None,
+                        None,
+                        None,
+                        Some(prompt.clone()),
+                    )
+                };
                 Self::send_internal(
                     inner,
                     ServerMessage::InputRequest { command_id, kind: mode, prompt, seq: None },
                 );
+                if let Some((tx, ev)) = ev_opt {
+                    let _ = tx.send(ev);
+                }
             }
             AnnotatorEvent::InputRequestEnd { command_id } => {
+                let ev_opt = {
+                    let mut in_lock = inner.write().unwrap_or_else(|e| e.into_inner());
+                    if in_lock.status == "waiting_input" {
+                        in_lock.status = "running".to_string();
+                        in_lock.waiting_prompt = None;
+                        let cmd = in_lock.last_command.clone();
+                        in_lock.last_preview = format!("⏳ {}", truncate_preview(&cmd, 60));
+                        prepare_session_event(meta, &in_lock, "updated", None, None, None, None)
+                    } else {
+                        None
+                    }
+                };
                 Self::send_internal(inner, ServerMessage::InputRequestEnd { command_id, seq: None });
+                if let Some((tx, ev)) = ev_opt {
+                    let _ = tx.send(ev);
+                }
             }
             AnnotatorEvent::Structured { command_id, view, data } => {
                 Self::send_internal(
@@ -399,21 +577,18 @@ impl Session {
         }
     }
 
-    pub fn summary(&self) -> SessionSummary {
-        let in_lock = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        SessionSummary {
+    fn meta(&self) -> SessionMeta {
+        SessionMeta {
             id: self.id.clone(),
             created_at: self.created_at,
-            last_active_at: in_lock.last_active_at,
-            cwd: in_lock.cwd.clone(),
-            connected: in_lock.client.is_some(),
-            sandbox_mode: match self.sandbox_mode {
-                SandboxMode::None => "none".into(),
-                SandboxMode::Bwrap => "bwrap".into(),
-            },
-            name: in_lock.name.clone(),
-            ssh_target: in_lock.ssh_target.clone(),
+            sandbox_mode: self.sandbox_mode,
+            shell: self.shell.clone(),
         }
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        let in_lock = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        build_summary(&self.meta(), &in_lock)
     }
 
     pub fn name(&self) -> String {
@@ -425,9 +600,15 @@ impl Session {
     }
 
     pub fn rename(&self, name: &str) {
-        let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        in_lock.name = name.trim().to_string();
-        in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+        let ev_opt = {
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            in_lock.name = name.trim().to_string();
+            in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+            prepare_session_event(&self.meta(), &in_lock, "updated", None, None, None, None)
+        };
+        if let Some((tx, ev)) = ev_opt {
+            let _ = tx.send(ev);
+        }
     }
 
     pub fn attach(
@@ -436,32 +617,41 @@ impl Session {
         last_seq: u64,
         want_raw: bool,
     ) -> Vec<ServerMessage> {
-        let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
-        in_lock.client = Some(sender.clone());
+        let (result, ev_opt) = {
+            let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
+            in_lock.client = Some(sender.clone());
 
-        if let Some(cancel) = self
-            .idle_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = cancel.send(());
-        }
-
-        if want_raw || last_seq > 0 {
-            in_lock
-                .history
-                .iter()
-                .filter(|m| m.seq().unwrap_or(0) > last_seq)
-                .cloned()
-                .collect()
-        } else {
-            for m in &in_lock.history {
-                let _ = sender.send(m.clone());
+            if let Some(cancel) = self
+                .idle_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = cancel.send(());
             }
-            Vec::new()
+
+            let res = if want_raw || last_seq > 0 {
+                in_lock
+                    .history
+                    .iter()
+                    .filter(|m| m.seq().unwrap_or(0) > last_seq)
+                    .cloned()
+                    .collect()
+            } else {
+                for m in &in_lock.history {
+                    let _ = sender.send(m.clone());
+                }
+                Vec::new()
+            };
+            let ev_opt =
+                prepare_session_event(&self.meta(), &in_lock, "updated", None, None, None, None);
+            (res, ev_opt)
+        };
+        if let Some((tx, ev)) = ev_opt {
+            let _ = tx.send(ev);
         }
+        result
     }
 
     pub fn raw_backlog_b64(&self) -> String {
@@ -475,13 +665,17 @@ impl Session {
 
     pub fn detach(&self, on_timeout_dispose: impl Fn(String) + Send + Sync + 'static) {
         let session_id = self.id.clone();
-        {
+        let ev_opt = {
             let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
             in_lock.client = None;
             if in_lock.closed {
                 return;
             }
+            prepare_session_event(&self.meta(), &in_lock, "updated", None, None, None, None)
+        };
+        if let Some((tx, ev)) = ev_opt {
+            let _ = tx.send(ev);
         }
 
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
@@ -500,12 +694,17 @@ impl Session {
     }
 
     pub fn write_command(&self, text: &str) {
+        let normalized = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim_end_matches('\n')
+            .to_string();
         {
             let mut in_lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
             in_lock.last_active_at = chrono::Utc::now().timestamp_millis();
-            in_lock.pending_command_text = Some(text.to_string());
+            in_lock.pending_command_text = Some(normalized.clone());
         }
-        let line = format!("{}\r", text.trim_end());
+        let line = format!("{}\r", normalized);
         let _ = self.pty.write(line.as_bytes());
     }
 
@@ -528,10 +727,11 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .cwd
             .clone();
+        let shell_path = self.shell.clone();
         let inner_clone = Arc::clone(&self.inner);
 
         tokio::spawn(async move {
-            let res = compute_completions(&text, cursor, &cwd).await;
+            let res = compute_completions_for_shell(&text, cursor, &cwd, &shell_path).await;
             Self::send_internal(
                 &inner_clone,
                 ServerMessage::Completion {
@@ -667,6 +867,7 @@ mod tests {
         let inner = Arc::new(RwLock::new(InnerSession {
             seq: 0,
             client: Some(tx),
+            event_tx: None,
             history: VecDeque::new(),
             raw_ring: VecDeque::new(),
             raw_bytes: 0,
@@ -677,6 +878,11 @@ mod tests {
             pending_ssh_command: None,
             pending_command_text: None,
             prompt_ready_seen: false,
+            status: "idle".to_string(),
+            last_command: String::new(),
+            last_preview: String::new(),
+            last_exit_code: None,
+            waiting_prompt: None,
             last_active_at: 0,
             closed: false,
         }));

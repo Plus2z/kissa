@@ -6,13 +6,14 @@ use kissa_core::danger::DangerRule;
 use kissa_core::manager::check_danger_command;
 use kissa_core::protocol::{ClientMessage, ServerMessage, SshTarget};
 use kissa_core::session::{Session, SessionSummary};
+use kissa_core::shell::{list_available_shells, ShellInfo};
 use kissa_core::ssh::{validate_ssh_target, SshHost};
 use kissa_core::storage::{read_settings, write_settings, StoredSettings};
 use serde::Deserialize;
 use std::sync::OnceLock;
 use tauri::ipc::Channel;
-use tauri::State;
-use tokio::sync::mpsc;
+use tauri::{Manager, State};
+use tokio::sync::{mpsc, oneshot};
 
 static SYSTEM_AVATAR: OnceLock<Option<SystemAvatar>> = OnceLock::new();
 static SYSTEM_AVATAR_DATA_URL: OnceLock<Option<String>> = OnceLock::new();
@@ -83,7 +84,37 @@ pub async fn session_subscribe(
     channel: Channel<ServerMessage>,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
-    *state.client_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    *state.client_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    if let Some(prev_cancel) = state
+        .broadcast_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(cancel_tx)
+    {
+        let _ = prev_cancel.send(());
+    }
+
+    let mut ev_rx = state.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                res = ev_rx.recv() => {
+                    match res {
+                        Ok(msg) => {
+                            if tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
 
     // Spawn channel forwarding loop
     tokio::spawn(async move {
@@ -263,9 +294,77 @@ pub fn list_sessions(state: State<'_, AppState>) -> Vec<SessionSummary> {
 }
 
 #[tauri::command]
-pub fn create_session(state: State<'_, AppState>) -> Result<SessionSummary, String> {
-    let s = state.create_session(None).map_err(|e| e.to_string())?;
+pub fn create_session(
+    state: State<'_, AppState>,
+    shell: Option<String>,
+) -> Result<SessionSummary, String> {
+    let s = state
+        .create_session_with_shell(None, shell)
+        .map_err(|e| e.to_string())?;
     Ok(s.summary())
+}
+
+#[tauri::command]
+pub fn list_shells() -> Vec<ShellInfo> {
+    list_available_shells()
+}
+
+#[tauri::command]
+pub fn send_desktop_notification(
+    title: String,
+    body: String,
+    urgency: Option<String>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let urg = match urgency.as_deref() {
+            Some("critical") => "critical",
+            Some("low") => "low",
+            _ => "normal",
+        };
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=Kissa",
+                &format!("--urgency={}", urg),
+                "--expire-time=5000",
+                &title,
+                &body,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = urgency;
+        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            escaped_body, escaped_title
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, body, urgency);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -34,7 +34,7 @@ pub struct DiffData {
 const MAX_DIFF_LINES: usize = 8000;
 
 static DIFF_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^diff --git a/(.+) b/(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^diff --git [a-z]/(.+) [a-z]/(.+)$").unwrap());
 
 pub fn parse_diff(text: &str) -> Option<DiffData> {
     let lines: Vec<&str> = text.split('\n').collect();
@@ -145,6 +145,23 @@ index e69de29..4b825dc 100644
 +world
 "#;
         let res = parse_diff(diff).expect("Should parse diff");
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].path, "f.txt");
+        assert_eq!(res.files[0].additions, 1);
+        assert_eq!(res.files[0].deletions, 0);
+    }
+
+    #[test]
+    fn test_parse_diff_mnemonic_prefix() {
+        let diff = r#"diff --git i/f.txt w/f.txt
+index e69de29..4b825dc 100644
+--- i/f.txt
++++ w/f.txt
+@@ -1 +1,2 @@
+ hello
++world
+"#;
+        let res = parse_diff(diff).expect("Should parse mnemonic diff");
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.files[0].path, "f.txt");
         assert_eq!(res.files[0].additions, 1);

@@ -82,7 +82,7 @@ export function CommandBubble({ msg }: { msg: ChatMessage }) {
               </span>
             )}
             <span className="mr-1.5 opacity-70">❯</span>
-            <span>{msg.text}</span>
+            <span className="whitespace-pre-wrap">{msg.text}</span>
           </div>
         </div>
         <div className="mt-1 flex items-center justify-end gap-2 pr-1 text-[11px] text-ink-2">

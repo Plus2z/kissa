@@ -15,6 +15,38 @@ fn default_ssh_port() -> u16 {
     22
 }
 
+fn default_session_status() -> String {
+    "idle".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+    #[serde(rename = "lastActiveAt")]
+    pub last_active_at: i64,
+    pub cwd: String,
+    pub connected: bool,
+    #[serde(rename = "sandboxMode")]
+    pub sandbox_mode: String,
+    pub name: String,
+    #[serde(rename = "sshTarget")]
+    pub ssh_target: Option<SshTarget>,
+    #[serde(default)]
+    pub shell: String,
+    #[serde(default = "default_session_status")]
+    pub status: String, // "idle" | "running" | "waiting_input" | "failed"
+    #[serde(rename = "lastPreview", default)]
+    pub last_preview: String,
+    #[serde(rename = "lastCommand", default)]
+    pub last_command: String,
+    #[serde(rename = "lastExitCode", default)]
+    pub last_exit_code: Option<i32>,
+    #[serde(rename = "waitingPrompt", default)]
+    pub waiting_prompt: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
@@ -196,6 +228,24 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
     },
+    #[serde(rename = "session_event")]
+    SessionEvent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        event: String, // "created" | "updated" | "removed" | "command_start" | "command_end" | "input_request"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<Box<SessionSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(rename = "durationMs", default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
 }
 
 impl ServerMessage {
@@ -217,6 +267,7 @@ impl ServerMessage {
             ServerMessage::BoundaryMode { seq, .. } => *seq,
             ServerMessage::System { seq, .. } => *seq,
             ServerMessage::Error { seq, .. } => *seq,
+            ServerMessage::SessionEvent { seq, .. } => *seq,
         }
     }
 
@@ -238,6 +289,7 @@ impl ServerMessage {
             ServerMessage::BoundaryMode { seq, .. } => *seq = Some(new_seq),
             ServerMessage::System { seq, .. } => *seq = Some(new_seq),
             ServerMessage::Error { seq, .. } => *seq = Some(new_seq),
+            ServerMessage::SessionEvent { seq, .. } => *seq = Some(new_seq),
         }
     }
 
@@ -307,5 +359,37 @@ mod tests {
             ServerMessage::Ready { name, .. } => assert_eq!(name, ""),
             _ => panic!("Expected Ready"),
         }
+
+        let summary = SessionSummary {
+            id: "sid-1".to_string(),
+            created_at: 100,
+            last_active_at: 200,
+            cwd: "/tmp".to_string(),
+            connected: true,
+            sandbox_mode: "none".to_string(),
+            name: "work".to_string(),
+            ssh_target: None,
+            shell: "/bin/zsh".to_string(),
+            status: "running".to_string(),
+            last_preview: "⏳ cargo test".to_string(),
+            last_command: "cargo test".to_string(),
+            last_exit_code: None,
+            waiting_prompt: None,
+        };
+        let ev = ServerMessage::SessionEvent {
+            session_id: "sid-1".to_string(),
+            event: "command_start".to_string(),
+            summary: Some(Box::new(summary)),
+            command: Some("cargo test".to_string()),
+            exit_code: None,
+            duration_ms: None,
+            prompt: None,
+            seq: None,
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev_json.contains(r#""type":"session_event""#));
+        assert!(ev_json.contains(r#""sessionId":"sid-1""#));
+        let parsed_ev: ServerMessage = serde_json::from_str(&ev_json).unwrap();
+        assert_eq!(ev, parsed_ev);
     }
 }

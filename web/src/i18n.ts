@@ -4,6 +4,8 @@ export const I18N = {
   zh: {
     // 顶栏 (Header)
     sessions: '会话',
+    chatsTitle: '会话列表',
+    toggleSidebar: '展开/折叠会话栏 (Ctrl+B)',
     settings: '设置',
     terminalView: '终端视图',
     returnToChat: '返回对话',
@@ -16,7 +18,7 @@ export const I18N = {
     fullscreenActive: '全屏程序运行中',
 
     // 输入条 (InputBar)
-    inputPlaceholderReady: '输入命令或 / 快捷指令 · ↑/↓ 历史 · Tab 补全',
+    inputPlaceholderReady: '输入命令或 / 快捷指令 · Shift+Enter 换行 · Ctrl+R 历史 · Tab 补全',
     inputPlaceholderRunning: '命令运行中,回车将作为输入发送(Ctrl+C 中断)',
     inputPlaceholderFullscreen: '全屏程序运行中(在终端视图里交互),此处输入将发送给程序',
     inputPlaceholderConnecting: '等待连接…',
@@ -26,6 +28,11 @@ export const I18N = {
     compModeCommand: '命令',
     compModeFile: '参数 / 文件',
     compTotal: (count: number) => `共 ${count} 项 · Tab 循环 ↑↓ 选择 Enter 确认 Esc 关闭`,
+    historySearchTitle: '历史命令检索',
+    historySearchPlaceholder: '输入关键词模糊检索历史命令…',
+    historySearchHint: '↑↓ 选择 · Enter 填入 · Ctrl+Enter 执行 · Esc 关闭',
+    historySearchEmpty: '未匹配到历史命令',
+    ghostHint: '→ 采纳补全',
     dangerTitle: '⚠️ 危险命令,确认执行?',
     dangerProceed: '仍要执行',
     dangerCancel: '取消',
@@ -37,9 +44,13 @@ export const I18N = {
       '• /clear - 清空界面对话气泡\n' +
       '• /export - 导出完整对话流为 Markdown\n' +
       '• /ssh - 快速管理并连接远程主机\n' +
+      '• Shift+Enter - 输入框换行编写多行命令\n' +
       '• ↑ / ↓ - 回溯浏览历史执行命令\n' +
+      '• Ctrl+R - 模糊检索历史命令记录\n' +
+      '• → / Alt+→ - 采纳灰字幽灵补全 / 逐词采纳\n' +
       '• Tab - 智能补全 / 光标不在输入框时一键聚焦\n' +
-      '• Ctrl+F - 检索历史命令与输出内容\n' +
+      '• Ctrl+B - 展开/折叠左侧联系人会话栏\n' +
+      '• Ctrl+F - 检索当前会话命令与输出内容\n' +
       '• Ctrl+L - 清空对话流\n' +
       '• Ctrl+C - 中断当前正在运行的命令',
 
@@ -101,9 +112,12 @@ export const I18N = {
     nextMatch: '下一个 (Enter)',
     closeSearch: '关闭 (Esc)',
 
-    // 会话面板 (SessionPanel)
+    // 会话面板与左侧联系人栏 (SessionSidebar)
     sessionTitle: '会话管理',
+    sidebarSearchPlaceholder: '搜索会话或主机...',
     newSession: '+ 新建会话',
+    newLocalSession: '新建本地会话',
+    newShellWith: (name: string) => `使用 ${name} 新建`,
     sshConnect: '🔗 SSH 连接',
     renameTerminal: '重命名终端',
     renamePlaceholder: '终端名(留空恢复默认)',
@@ -114,10 +128,27 @@ export const I18N = {
     modeSandbox: '隔离',
     modeHost: '本机',
     deleteSession: '关闭会话',
-    defaultSessionName: '终端会话',
+    closeSession: '关闭会话',
+    defaultSessionName: '本地终端',
+    noSessionsFound: '没有匹配的会话',
+    statusWaitingInput: '[等待输入]',
+    statusFailed: '[失败]',
+    statusRunning: '运行中',
     loadSessionFailed: '无法加载会话列表',
     createSessionFailed: '无法创建会话',
     closeSessionFailed: '无法关闭会话',
+    notificationsTitle: '桌面系统通知',
+    notificationsDesc: '后台会话完成、报错或等待密码时发送通知',
+    notificationsOn: '通知已开启',
+    notificationsOff: '通知已静音',
+    notifCmdDoneTitle: (name: string) => `✓ ${name} 命令执行完成`,
+    notifCmdDoneBody: (cmd: string, ms: number) =>
+      `${cmd} (${ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`})`,
+    notifCmdFailedTitle: (name: string, code: number | string) =>
+      `✗ ${name} 命令异常退出 (${code})`,
+    notifCmdFailedBody: (cmd: string) => cmd,
+    notifInputTitle: (name: string) => `🔑 ${name} 等待输入`,
+    notifInputBody: '程序正在等待确认或密码输入',
 
     // SSH 弹窗 (SshDialog)
     sshDialogTitle: '🔗 新建 SSH 连接',
@@ -170,6 +201,9 @@ export const I18N = {
     language: '界面语言',
     langZh: '简体中文',
     langEn: 'English',
+    defaultShell: '默认 Shell',
+    defaultShellDesc: '新建本地会话时使用的终端解释器',
+    shellAuto: '自动探测 ($SHELL / Bash)',
 
     previewPrompt: 'user@kissa:~/project$ ls -la',
     previewWarn: '[提示] 构建完成，0 处错误。',
@@ -227,6 +261,8 @@ export const I18N = {
   en: {
     // Top bar (Header)
     sessions: 'Sessions',
+    chatsTitle: 'Chats',
+    toggleSidebar: 'Toggle Sidebar (Ctrl+B)',
     settings: 'Settings',
     terminalView: 'Terminal View',
     returnToChat: 'Return to Chat',
@@ -239,7 +275,7 @@ export const I18N = {
     fullscreenActive: 'Fullscreen App Active',
 
     // Input bar (InputBar)
-    inputPlaceholderReady: 'Enter command or / shortcut · ↑/↓ History · Tab Complete',
+    inputPlaceholderReady: 'Enter command or / · Shift+Enter newline · Ctrl+R history · Tab complete',
     inputPlaceholderRunning: 'Command running, Enter sends input (Ctrl+C to interrupt)',
     inputPlaceholderFullscreen: 'Fullscreen app running (interact in terminal view), input here sends to app',
     inputPlaceholderConnecting: 'Connecting to server…',
@@ -249,6 +285,11 @@ export const I18N = {
     compModeCommand: 'Command',
     compModeFile: 'Arguments / Files',
     compTotal: (count: number) => `Total ${count} items · Tab to cycle ↑↓ select Enter to confirm Esc to close`,
+    historySearchTitle: 'Reverse History Search',
+    historySearchPlaceholder: 'Fuzzy search command history…',
+    historySearchHint: '↑↓ select · Enter fill · Ctrl+Enter run · Esc close',
+    historySearchEmpty: 'No matching commands in history',
+    ghostHint: '→ accept',
     dangerTitle: '⚠️ Dangerous command, proceed?',
     dangerProceed: 'Run Anyway',
     dangerCancel: 'Cancel',
@@ -260,9 +301,13 @@ export const I18N = {
       '• /clear - Clear chat messages\n' +
       '• /export - Export conversation as Markdown\n' +
       '• /ssh - Manage and connect to SSH hosts\n' +
+      '• Shift+Enter - Insert newline for multi-line commands\n' +
       '• ↑ / ↓ - Browse command history\n' +
+      '• Ctrl+R - Fuzzy reverse history search\n' +
+      '• → / Alt+→ - Accept ghost suggestion / accept next word\n' +
       '• Tab - Smart autocomplete / focus input when unfocused\n' +
-      '• Ctrl+F - Search history and command outputs\n' +
+      '• Ctrl+B - Toggle left contacts sidebar\n' +
+      '• Ctrl+F - Search current session history & output\n' +
       '• Ctrl+L - Clear chat conversation\n' +
       '• Ctrl+C - Interrupt current running command',
 
@@ -324,9 +369,12 @@ export const I18N = {
     nextMatch: 'Next (Enter)',
     closeSearch: 'Close (Esc)',
 
-    // Sessions panel (SessionPanel)
+    // Sessions sidebar (SessionSidebar)
     sessionTitle: 'Sessions',
+    sidebarSearchPlaceholder: 'Search sessions or hosts...',
     newSession: '+ New Session',
+    newLocalSession: 'New Local Session',
+    newShellWith: (name: string) => `New with ${name}`,
     sshConnect: '🔗 SSH',
     renameTerminal: 'Rename Session',
     renamePlaceholder: 'Session name (leave empty for default)',
@@ -337,10 +385,27 @@ export const I18N = {
     modeSandbox: 'Isolated',
     modeHost: 'Host',
     deleteSession: 'Close Session',
-    defaultSessionName: 'Terminal Session',
+    closeSession: 'Close Session',
+    defaultSessionName: 'Local Terminal',
+    noSessionsFound: 'No matching sessions',
+    statusWaitingInput: '[Input]',
+    statusFailed: '[Failed]',
+    statusRunning: 'Running',
     loadSessionFailed: 'Failed to load sessions',
     createSessionFailed: 'Failed to create session',
     closeSessionFailed: 'Failed to close session',
+    notificationsTitle: 'Desktop Notifications',
+    notificationsDesc: 'Notify when background sessions finish, fail, or need input',
+    notificationsOn: 'Notifications enabled',
+    notificationsOff: 'Notifications muted',
+    notifCmdDoneTitle: (name: string) => `✓ ${name} finished`,
+    notifCmdDoneBody: (cmd: string, ms: number) =>
+      `${cmd} (${ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`})`,
+    notifCmdFailedTitle: (name: string, code: number | string) =>
+      `✗ ${name} exited with ${code}`,
+    notifCmdFailedBody: (cmd: string) => cmd,
+    notifInputTitle: (name: string) => `🔑 ${name} needs input`,
+    notifInputBody: 'A command is waiting for password or confirmation',
 
     // SSH Dialog (SshDialog)
     sshDialogTitle: '🔗 New SSH Connection',
@@ -393,6 +458,9 @@ export const I18N = {
     language: 'Language',
     langZh: '简体中文',
     langEn: 'English',
+    defaultShell: 'Default Shell',
+    defaultShellDesc: 'Shell interpreter for new local sessions',
+    shellAuto: 'Auto-detect ($SHELL / Bash)',
 
     previewPrompt: 'user@kissa:~/project$ ls -la',
     previewWarn: '[WARN] Build completed with 0 errors.',

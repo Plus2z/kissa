@@ -1,5 +1,6 @@
 //! Tab completion engine with Rust native fast-paths and auxiliary Bash completion fallback.
 
+use crate::shell::{detect_shell_kind, ShellKind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -432,7 +433,130 @@ fn complete_filesystem_path(word: &str, cwd: &str, dirs_only: bool) -> (Vec<Stri
     (items, dirs)
 }
 
+const ZSH_COMPLETION_ENGINE: &str = r#"
+zmodload zsh/parameter 2>/dev/null || true
+word="$1"
+mode="$2"
+
+typeset -a matches
+if [[ "$mode" == "command" ]]; then
+  for k in ${(k)aliases} ${(k)functions} ${(k)builtins} ${(k)commands}; do
+    [[ "$k" == ${word}* ]] && matches+=("$k")
+  done
+else
+  matches=(${~word}*(N))
+fi
+
+typeset -A seen
+for item in "${matches[@]}"; do
+  [[ -z "$item" ]] && continue
+  if [[ -z "${seen[$item]}" ]]; then
+    seen[$item]=1
+    printf "%s\n" "$item"
+  fi
+done | head -n 500
+
+printf "\x1e\n"
+for item in "${matches[@]}"; do
+  [[ -d "$item" ]] && printf "%s\n" "$item"
+done
+"#;
+
+pub fn parse_fish_completions(stdout: &str, cwd: &str) -> (Vec<String>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut dirs = Vec::new();
+    let mut item_set = HashSet::new();
+    let mut dir_set = HashSet::new();
+
+    for line in stdout.lines() {
+        let candidate = line.split('\t').next().unwrap_or("").trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let clean = candidate.trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        let is_dir = candidate.ends_with('/') || Path::new(cwd).join(clean).is_dir();
+        if item_set.insert(clean.to_string()) {
+            items.push(clean.to_string());
+        }
+        if is_dir && dir_set.insert(clean.to_string()) {
+            dirs.push(clean.to_string());
+        }
+        if items.len() >= MAX_ITEMS {
+            break;
+        }
+    }
+
+    (items, dirs)
+}
+
+fn parse_delimited_completions(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut dirs = Vec::new();
+    let mut item_set = HashSet::new();
+
+    let parts: Vec<&str> = stdout.split("\x1e\n").collect();
+    if let Some(p0) = parts.first() {
+        for line in p0.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && item_set.insert(trimmed.to_string()) {
+                items.push(trimmed.to_string());
+            }
+        }
+    }
+    if parts.len() > 1 {
+        for line in parts[1].lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                dirs.push(trimmed.to_string());
+                if item_set.insert(trimmed.to_string()) {
+                    items.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if items.len() > MAX_ITEMS {
+        items.truncate(MAX_ITEMS);
+    }
+
+    (items, dirs)
+}
+
+async fn run_bash_completion(text: &str, cursor_byte: usize, valid_cwd: &str) -> (Vec<String>, Vec<String>) {
+    let char_cursor = text[..cursor_byte].chars().count();
+    let cursor_str = char_cursor.to_string();
+    let Ok(child) = Command::new("bash")
+        .args(["-c", BASH_COMPLETION_ENGINE, "--", text, &cursor_str])
+        .current_dir(valid_cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_millis(TIMEOUT_MS), child.wait_with_output()).await else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_delimited_completions(&stdout)
+}
+
 pub async fn compute_completions(text: &str, cursor: usize, cwd: &str) -> CompletionResponse {
+    compute_completions_for_shell(text, cursor, cwd, "bash").await
+}
+
+pub async fn compute_completions_for_shell(
+    text: &str,
+    cursor: usize,
+    cwd: &str,
+    shell_path: &str,
+) -> CompletionResponse {
     let ctx = word_context_at(text, cursor);
 
     let valid_cwd = if Path::new(cwd).is_dir() {
@@ -496,73 +620,84 @@ pub async fn compute_completions(text: &str, cursor: usize, cwd: &str) -> Comple
         }
     }
 
-    let char_cursor = text[..cursor_byte].chars().count();
-    let cursor_str = char_cursor.to_string();
-    let child = Command::new("bash")
-        .args(["-c", BASH_COMPLETION_ENGINE, "--", text, &cursor_str])
-        .current_dir(valid_cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
-
-    let Ok(child) = child else {
-        return CompletionResponse {
-            items: Vec::new(),
-            dirs: Vec::new(),
-            start: ctx.start,
-            end: ctx.end,
-            mode: ctx.mode,
-        };
-    };
-
-    let timeout_fut = tokio::time::timeout(Duration::from_millis(TIMEOUT_MS), child.wait_with_output());
-    let Ok(Ok(output)) = timeout_fut.await else {
-        return CompletionResponse {
-            items: Vec::new(),
-            dirs: Vec::new(),
-            start: ctx.start,
-            end: ctx.end,
-            mode: ctx.mode,
-        };
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut items = Vec::new();
-    let mut dirs = Vec::new();
-    let mut item_set = HashSet::new();
-
-    let parts: Vec<&str> = stdout.split("\x1e\n").collect();
-    if let Some(p0) = parts.first() {
-        for line in p0.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && item_set.insert(trimmed.to_string()) {
-                items.push(trimmed.to_string());
-            }
-        }
-    }
-    if parts.len() > 1 {
-        for line in parts[1].lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                dirs.push(trimmed.to_string());
-                if item_set.insert(trimmed.to_string()) {
-                    items.push(trimmed.to_string());
+    match detect_shell_kind(shell_path) {
+        Some(ShellKind::Fish) => {
+            let prefix = &text[..cursor_byte];
+            if let Ok(child) = Command::new(shell_path)
+                .args(["-c", "complete -C -- $argv[1]", "--", prefix])
+                .current_dir(valid_cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                if let Ok(Ok(output)) =
+                    tokio::time::timeout(Duration::from_millis(TIMEOUT_MS), child.wait_with_output())
+                        .await
+                {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let (items, dirs) = parse_fish_completions(&stdout, valid_cwd);
+                    if !items.is_empty() {
+                        return CompletionResponse {
+                            items,
+                            dirs,
+                            start: ctx.start,
+                            end: ctx.end,
+                            mode: ctx.mode,
+                        };
+                    }
                 }
             }
+            let (items, dirs) = run_bash_completion(text, cursor_byte, valid_cwd).await;
+            CompletionResponse {
+                items,
+                dirs,
+                start: ctx.start,
+                end: ctx.end,
+                mode: ctx.mode,
+            }
         }
-    }
-
-    if items.len() > MAX_ITEMS {
-        items.truncate(MAX_ITEMS);
-    }
-
-    CompletionResponse {
-        items,
-        dirs,
-        start: ctx.start,
-        end: ctx.end,
-        mode: ctx.mode,
+        Some(ShellKind::Zsh) => {
+            let mut items = Vec::new();
+            let mut dirs = Vec::new();
+            let (bash_items, bash_dirs) = run_bash_completion(text, cursor_byte, valid_cwd).await;
+            if !bash_items.is_empty() {
+                items = bash_items;
+                dirs = bash_dirs;
+            } else if let Ok(child) = Command::new(shell_path)
+                .args(["-c", ZSH_COMPLETION_ENGINE, "--", &ctx.word, &ctx.mode])
+                .current_dir(valid_cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                if let Ok(Ok(output)) =
+                    tokio::time::timeout(Duration::from_millis(TIMEOUT_MS), child.wait_with_output())
+                        .await
+                {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    (items, dirs) = parse_delimited_completions(&stdout);
+                }
+            }
+            CompletionResponse {
+                items,
+                dirs,
+                start: ctx.start,
+                end: ctx.end,
+                mode: ctx.mode,
+            }
+        }
+        _ => {
+            let (items, dirs) = run_bash_completion(text, cursor_byte, valid_cwd).await;
+            CompletionResponse {
+                items,
+                dirs,
+                start: ctx.start,
+                end: ctx.end,
+                mode: ctx.mode,
+            }
+        }
     }
 }
 
@@ -678,5 +813,17 @@ mod tests {
         assert_eq!(utf16_res.start, 8);
         assert_eq!(utf16_res.end, 11);
         assert_eq!(utf16_res.items, vec!["./alpha.txt".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_fish_completions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let cwd = dir.path().to_str().unwrap();
+
+        let sample = "status\tShow status\nsrc/\tDirectory\nsrc\tDuplicate\n--short\tShort format\n";
+        let (items, dirs) = parse_fish_completions(sample, cwd);
+        assert_eq!(items, vec!["status", "src", "--short"]);
+        assert_eq!(dirs, vec!["src"]);
     }
 }

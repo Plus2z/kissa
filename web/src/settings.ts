@@ -132,6 +132,10 @@ export interface SettingsState {
   colorScheme: ColorSchemeId
   /** 界面语言 */
   language: Language
+  /** 默认 Shell ('auto' | 'bash' | 'zsh' | 'fish' | path) */
+  shell: string
+  /** 是否启用系统桌面通知 */
+  notificationsEnabled: boolean
   /** 终端内容字号(px),作用于命令/输出/输入框/补全/终端视图 */
   fontSize: number
   /** 终端等宽字体 */
@@ -146,6 +150,8 @@ export interface SettingsState {
   setBubbleTheme: (b: BubbleTheme) => void
   setColorScheme: (c: ColorSchemeId) => void
   setLanguage: (l: Language) => void
+  setShell: (s: string) => void
+  setNotificationsEnabled: (v: boolean) => void
   setFontSize: (n: number) => void
   setFontFamily: (f: string) => void
   setUserAvatar: (a: AvatarCfg) => void
@@ -161,6 +167,8 @@ const DEFAULTS = {
   bubbleTheme: 'wechat' as BubbleTheme,
   colorScheme: 'default' as ColorSchemeId,
   language: 'zh' as Language,
+  shell: 'auto',
+  notificationsEnabled: true,
   fontSize: 13.5,
   fontFamily: 'default',
   userAvatar: null,
@@ -178,6 +186,11 @@ function load(): typeof DEFAULTS {
       fontSize: Math.min(22, Math.max(11, Number(parsed.fontSize) || DEFAULTS.fontSize)),
       fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily : DEFAULTS.fontFamily,
       language: parsed.language === 'en' ? 'en' : 'zh',
+      shell: typeof parsed.shell === 'string' && parsed.shell.trim() ? parsed.shell.trim() : DEFAULTS.shell,
+      notificationsEnabled:
+        typeof parsed.notificationsEnabled === 'boolean'
+          ? parsed.notificationsEnabled
+          : DEFAULTS.notificationsEnabled,
       colorScheme:
         typeof parsed.colorScheme === 'string' && parsed.colorScheme in COLOR_SCHEMES
           ? (parsed.colorScheme as ColorSchemeId)
@@ -198,6 +211,8 @@ export const useSettings = create<SettingsState>()((set) => {
     setBubbleTheme: (bubbleTheme) => set({ bubbleTheme }),
     setColorScheme: (colorScheme) => set({ colorScheme }),
     setLanguage: (language) => set({ language }),
+    setShell: (shell) => set({ shell }),
+    setNotificationsEnabled: (notificationsEnabled) => set({ notificationsEnabled }),
     setFontSize: (fontSize) => set({ fontSize }),
     setFontFamily: (fontFamily) => set({ fontFamily }),
     setUserAvatar: (userAvatar) => set({ userAvatar }),
@@ -214,6 +229,8 @@ useSettings.subscribe((s) => {
     bubbleTheme: s.bubbleTheme,
     colorScheme: s.colorScheme,
     language: s.language,
+    shell: s.shell,
+    notificationsEnabled: s.notificationsEnabled,
     fontSize: s.fontSize,
     fontFamily: s.fontFamily,
     userAvatar: s.userAvatar,
@@ -234,6 +251,8 @@ interface Snapshot {
   bubbleTheme: BubbleTheme
   colorScheme: ColorSchemeId
   language: Language
+  shell: string
+  notificationsEnabled: boolean
   fontSize: number
   fontFamily: string
   userAvatar: AvatarCfg
@@ -303,6 +322,11 @@ export async function hydrateSettingsFromServer(): Promise<void> {
           ? (remote.colorScheme as ColorSchemeId)
           : cur.colorScheme,
       language: remote.language === 'en' || remote.language === 'zh' ? remote.language : cur.language,
+      shell: typeof remote.shell === 'string' && remote.shell.trim() ? remote.shell.trim() : cur.shell,
+      notificationsEnabled:
+        typeof remote.notificationsEnabled === 'boolean'
+          ? remote.notificationsEnabled
+          : cur.notificationsEnabled,
       fontSize:
         typeof remote.fontSize === 'number'
           ? Math.min(22, Math.max(11, remote.fontSize))
@@ -340,6 +364,8 @@ function plainSnapshot(s: ReturnType<typeof useSettings.getState>): Snapshot {
     bubbleTheme: s.bubbleTheme,
     colorScheme: s.colorScheme,
     language: s.language,
+    shell: s.shell,
+    notificationsEnabled: s.notificationsEnabled,
     fontSize: s.fontSize,
     fontFamily: s.fontFamily,
     userAvatar: s.userAvatar,

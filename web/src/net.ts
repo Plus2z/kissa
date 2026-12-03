@@ -14,8 +14,9 @@ import { WebSocketTransport } from './transport/ws'
 import { TauriTransport } from './transport/tauri'
 import { useStore } from './store'
 import { truthLayer } from './truth/layer'
-import { hydrateSettingsFromServer } from './settings'
-import type { ClientMessage, ServerMessage, DangerRule } from './protocol'
+import { hydrateSettingsFromServer, useSettings } from './settings'
+import { notifySessionActivity } from './notifications'
+import type { ClientMessage, ServerMessage, DangerRule, SessionSummaryData } from './protocol'
 import { apiFetch } from './auth'
 
 const SESSION_KEY = 'kissa.session'
@@ -85,6 +86,28 @@ async function loadDangerRules(): Promise<void> {
   }
 }
 
+function sessionDisplayLabel(summary: SessionSummaryData | undefined, fallbackId: string): string {
+  if (!summary) return fallbackId.slice(0, 8)
+  if (summary.name) return summary.name
+  if (summary.sshTarget) {
+    return summary.sshTarget.user
+      ? `${summary.sshTarget.user}@${summary.sshTarget.host}`
+      : summary.sshTarget.host
+  }
+  const cwd = (summary.cwd || '').replace(/^\/home\/[^/]+/, '~')
+  return cwd || useStore.getState().hostname || 'Kissa'
+}
+
+export async function refreshSessions(): Promise<SessionInfo[]> {
+  try {
+    const list = await listSessions()
+    useStore.getState().setSessions(list)
+    return list
+  } catch {
+    return useStore.getState().sessions
+  }
+}
+
 /* ---- 消息路由 ---- */
 
 function routeMessage(msg: ServerMessage): void {
@@ -97,6 +120,30 @@ function routeMessage(msg: ServerMessage): void {
   }
   if (msg.type === 'completion') {
     onCompletion?.(msg)
+    return
+  }
+  if (msg.type === 'session_event') {
+    const store = useStore.getState()
+    if (msg.event === 'removed') {
+      store.removeSession(msg.sessionId)
+      return
+    }
+    if (msg.summary) {
+      store.upsertSession(msg.summary)
+    }
+    const activeId = store.sessionId
+    if (msg.event === 'command_end' || msg.event === 'input_request') {
+      if (msg.sessionId !== activeId) {
+        store.incrementUnread(msg.sessionId)
+      }
+      const matched = msg.summary ?? store.sessions.find((s) => s.id === msg.sessionId)
+      const label = sessionDisplayLabel(matched, msg.sessionId)
+      notifySessionActivity(msg, activeId, label, useSettings.getState().language, (sid) => {
+        if (sid !== useStore.getState().sessionId) {
+          switchSession(sid)
+        }
+      })
+    }
     return
   }
   if (msg.type === 'ready') {
@@ -116,6 +163,7 @@ function routeMessage(msg: ServerMessage): void {
       useStore.getState().setConnStatus('ready')
       useStore.getState().handleServer(msg)
     }
+    void refreshSessions()
     return
   }
   if (msg.type === 'replay') {
@@ -165,24 +213,25 @@ export const net = {
   },
 }
 
-export interface SessionInfo {
-  id: string
-  createdAt: number
-  lastActiveAt: number
-  cwd: string
-  connected: boolean
-  sandboxMode: 'none' | 'bwrap'
-  /** 用户自定义会话名(终端名);空 = 前端回退设备名/SSH 目标 */
+export type SessionInfo = SessionSummaryData
+
+export interface ShellOption {
+  kind: 'bash' | 'zsh' | 'fish'
+  path: string
   name: string
-  /** 当前 SSH 连接目标(若有) */
-  sshTarget: { user: string; host: string; port: number } | null
 }
 
 /** 会话重命名(终端名);改的是当前会话时本地即时生效(服务端无回执) */
 export function renameSession(sessionId: string, name: string): void {
   net.send({ type: 'rename', sessionId, name })
-  if (sessionId === useStore.getState().sessionId || sessionId === loadSessionId()) {
-    useStore.getState().setSessionName(name)
+  const trimmed = name.trim()
+  const store = useStore.getState()
+  if (sessionId === store.sessionId || sessionId === loadSessionId()) {
+    store.setSessionName(trimmed)
+  }
+  const existing = store.sessions.find((s) => s.id === sessionId)
+  if (existing) {
+    store.upsertSession({ ...existing, name: trimmed })
   }
 }
 
@@ -197,16 +246,36 @@ function clearViewForSessionChange(): void {
   useStore.getState().reset()
 }
 
+export async function listShells(): Promise<ShellOption[]> {
+  try {
+    const res = await apiFetch('/api/shells')
+    if (!res.ok) return []
+    return (await res.json()) as ShellOption[]
+  } catch {
+    return []
+  }
+}
+
 export async function listSessions(): Promise<SessionInfo[]> {
   const res = await apiFetch('/api/sessions')
   if (!res.ok) throw new Error('无法加载会话列表')
   return (await res.json()) as SessionInfo[]
 }
 
-export async function createSession(): Promise<SessionInfo> {
-  const res = await apiFetch('/api/sessions', { method: 'POST' })
+export async function createSession(shell?: string): Promise<SessionInfo> {
+  const init: RequestInit =
+    shell && shell !== 'auto'
+      ? {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ shell }),
+        }
+      : { method: 'POST' }
+  const res = await apiFetch('/api/sessions', init)
   if (!res.ok) throw new Error('无法创建会话')
-  return (await res.json()) as SessionInfo
+  const created = (await res.json()) as SessionInfo
+  useStore.getState().upsertSession(created)
+  return created
 }
 
 /* ---- SSH 会话与连接历史 ---- */
@@ -286,8 +355,12 @@ export async function closeSession(id: string): Promise<void> {
 }
 
 export function switchSession(id: string | null): void {
-  if (id) saveSessionId(id)
-  else clearSessionId()
+  if (id) {
+    saveSessionId(id)
+    useStore.getState().clearUnread(id)
+  } else {
+    clearSessionId()
+  }
   clearViewForSessionChange()
   net.restart()
 }

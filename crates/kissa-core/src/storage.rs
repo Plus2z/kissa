@@ -20,6 +20,10 @@ pub struct StoredSettings {
     pub color_scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(rename = "notificationsEnabled", skip_serializing_if = "Option::is_none")]
+    pub notifications_enabled: Option<bool>,
     #[serde(rename = "userAvatar", skip_serializing_if = "Option::is_none")]
     pub user_avatar: Option<serde_json::Value>,
     #[serde(rename = "termAvatar", skip_serializing_if = "Option::is_none")]
@@ -104,6 +108,17 @@ pub fn sanitize(raw: serde_json::Value) -> StoredSettings {
             out.language = Some(lang.to_string());
         }
     }
+    if let Some(shell) = obj.get("shell").and_then(|v| v.as_str()) {
+        let trimmed = shell.trim();
+        let valid_named = matches!(trimmed, "auto" | "bash" | "zsh" | "fish");
+        let valid_abs = trimmed.starts_with('/') && crate::shell::detect_shell_kind(trimmed).is_some();
+        if valid_named || valid_abs {
+            out.shell = Some(trimmed.to_string());
+        }
+    }
+    if let Some(notif) = obj.get("notificationsEnabled").and_then(|v| v.as_bool()) {
+        out.notifications_enabled = Some(notif);
+    }
     if let Some(fs) = obj.get("fontSize").and_then(|v| v.as_f64()) {
         if fs.is_finite() {
             out.font_size = Some(fs.clamp(11.0, 22.0));
@@ -170,6 +185,8 @@ mod tests {
             "bubbleTheme": "wechat",
             "fontSize": 30.0,
             "fontFamily": "Fira Code",
+            "shell": "zsh",
+            "notificationsEnabled": false,
             "userAvatar": { "kind": "emoji", "value": "🤖" },
             "invalidField": "drop me"
         });
@@ -178,6 +195,11 @@ mod tests {
         assert_eq!(s.bubble_theme.as_deref(), Some("wechat"));
         assert_eq!(s.font_size, Some(22.0)); // clamped
         assert_eq!(s.font_family.as_deref(), Some("Fira Code"));
+        assert_eq!(s.shell.as_deref(), Some("zsh"));
+        assert_eq!(s.notifications_enabled, Some(false));
         assert!(s.user_avatar.is_some());
+
+        let invalid_shell = sanitize(serde_json::json!({ "shell": "evilsh" }));
+        assert_eq!(invalid_shell.shell, None);
     }
 }

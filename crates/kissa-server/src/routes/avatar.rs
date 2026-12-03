@@ -1,4 +1,4 @@
-//! Avatar endpoint matching server/src/index.ts.
+//! System user avatar endpoint for kissa-server.
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};

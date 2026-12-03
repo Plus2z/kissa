@@ -83,6 +83,15 @@ async function tauriApiFetch(input: string, init: RequestInit = {}): Promise<Res
     })
   }
 
+  // 3b. Available Shells
+  if (url === '/api/shells') {
+    const shells = await invoke('list_shells')
+    return new Response(JSON.stringify(shells), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
   // 4. Sessions
   if (url === '/api/sessions') {
     if (method === 'GET') {
@@ -104,7 +113,7 @@ async function tauriApiFetch(input: string, init: RequestInit = {}): Promise<Res
           headers: { 'content-type': 'application/json' },
         })
       } else {
-        const session = await invoke('create_session')
+        const session = await invoke('create_session', { shell: body?.shell ?? null })
         return new Response(JSON.stringify(session), {
           status: 201,
           headers: { 'content-type': 'application/json' },

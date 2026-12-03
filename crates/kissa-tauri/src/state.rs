@@ -4,7 +4,7 @@ use kissa_core::manager::SessionManager;
 use kissa_core::protocol::{ServerMessage, SshTarget};
 use kissa_core::session::{Session, SessionSummary};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -12,6 +12,7 @@ pub struct AppState {
     pub active_session: Arc<RwLock<Option<Session>>>,
     pub pending_size: Arc<RwLock<Option<(u16, u16)>>>,
     pub client_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ServerMessage>>>>,
+    pub broadcast_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub hostname: String,
 }
 
@@ -44,8 +45,13 @@ impl AppState {
             active_session: Arc::new(RwLock::new(None)),
             pending_size: Arc::new(RwLock::new(None)),
             client_tx: Arc::new(Mutex::new(None)),
+            broadcast_cancel: Arc::new(Mutex::new(None)),
             hostname,
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerMessage> {
+        self.manager.subscribe_events()
     }
 
     pub fn get_session(&self, id: &str) -> Option<Session> {
@@ -53,10 +59,22 @@ impl AppState {
     }
 
     pub fn create_session(&self, ssh_target: Option<SshTarget>) -> Result<Session, anyhow::Error> {
+        self.create_session_with_shell(ssh_target, None)
+    }
+
+    pub fn create_session_with_shell(
+        &self,
+        ssh_target: Option<SshTarget>,
+        shell: Option<String>,
+    ) -> Result<Session, anyhow::Error> {
         let active_clone = Arc::clone(&self.active_session);
-        let session = self.manager.create_session_with_hook(ssh_target, move |sid| {
-            clear_if_active(&active_clone, &sid);
-        })?;
+        let session = self.manager.create_session_with_shell_and_hook(
+            ssh_target,
+            shell,
+            move |sid| {
+                clear_if_active(&active_clone, &sid);
+            },
+        )?;
 
         if let Some((cols, rows)) = *self.pending_size.read().unwrap_or_else(|e| e.into_inner()) {
             session.resize(cols, rows);

@@ -1,5 +1,5 @@
 /**
- * 与 server/src/protocol.ts 保持一致的前端侧协议定义。
+ * 与 crates/kissa-core/src/protocol.rs 保持一致的前端侧协议定义。
  */
 
 export type ClientMessage =
@@ -15,6 +15,33 @@ export interface SshTarget {
   host: string
   port: number
 }
+
+export type SessionStatus = 'idle' | 'running' | 'waiting_input' | 'failed'
+
+export interface SessionSummaryData {
+  id: string
+  createdAt: number
+  lastActiveAt: number
+  cwd: string
+  connected: boolean
+  sandboxMode: 'none' | 'bwrap'
+  name: string
+  sshTarget: SshTarget | null
+  shell?: string
+  status?: SessionStatus
+  lastPreview?: string
+  lastCommand?: string
+  lastExitCode?: number | null
+  waitingPrompt?: string | null
+}
+
+export type SessionEventKind =
+  | 'created'
+  | 'updated'
+  | 'removed'
+  | 'command_start'
+  | 'command_end'
+  | 'input_request'
 
 export type ServerMessage =
   | { type: 'ready'; sessionId: string; resumed: boolean; cols: number; rows: number; shell: string; hostname: string; name?: string }
@@ -33,6 +60,16 @@ export type ServerMessage =
   | { type: 'boundary_mode'; mode: 'osc133' | 'sentinel' | 'passthrough'; depth: number; targetName?: string }
   | { type: 'system'; text: string }
   | { type: 'error'; text: string }
+  | {
+      type: 'session_event'
+      sessionId: string
+      event: SessionEventKind
+      summary?: SessionSummaryData
+      command?: string
+      exitCode?: number | null
+      durationMs?: number
+      prompt?: string
+    }
 
 export interface DangerRule {
   id: string

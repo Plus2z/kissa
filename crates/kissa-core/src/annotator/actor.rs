@@ -568,14 +568,20 @@ impl<F: FnMut(AnnotatorEvent)> Osc133State<F> {
             "C" => {
                 self.flush_output(true);
                 let echoed = strip_ansi(&self.echo_buf)
+                    .replace("\r\n", "\n")
                     .trim_end_matches('\n')
                     .trim()
                     .to_string();
-                let fallback = self.fallback_text.as_ref().and_then(|f| f());
-                let text = if !echoed.is_empty() {
-                    echoed
-                } else {
-                    fallback.map(|s| s.trim().to_string()).unwrap_or_default()
+                let fallback = self.fallback_text.as_ref().and_then(|f| f()).map(|s| {
+                    s.replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .trim()
+                        .to_string()
+                });
+                let text = match fallback {
+                    Some(ref fb) if fb.contains('\n') && !fb.is_empty() => fb.clone(),
+                    _ if !echoed.is_empty() => echoed,
+                    _ => fallback.unwrap_or_default(),
                 };
 
                 self.echo_buf.clear();

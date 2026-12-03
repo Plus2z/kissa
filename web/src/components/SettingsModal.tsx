@@ -8,7 +8,7 @@
  * 纯单语言清晰描述,不中英文混杂。
  */
 
-import { useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import {
   useSettings,
   type ThemeMode,
@@ -16,6 +16,8 @@ import {
   type BubbleTheme,
   COLOR_SCHEMES,
 } from '../settings'
+import { listShells, type ShellOption } from '../net'
+import { ensureWebNotificationPermission } from '../notifications'
 import { t, type Language } from '../i18n'
 import { useStickerStore } from '../stickers'
 import { Avatar } from './Avatar'
@@ -167,6 +169,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     setColorScheme,
     language,
     setLanguage,
+    shell,
+    setShell,
+    notificationsEnabled,
+    setNotificationsEnabled,
     fontSize,
     setFontSize,
     fontFamily,
@@ -183,6 +189,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const tr = t(language)
   const [showTypography, setShowTypography] = useState(false)
   const [showStatusReplies, setShowStatusReplies] = useState(false)
+  const [shells, setShells] = useState<ShellOption[]>([])
+
+  useEffect(() => {
+    void listShells().then(setShells)
+  }, [])
 
   const themeOptions: Array<{ value: ThemeMode; label: string; icon: string }> = [
     { value: 'light', label: tr.themeLight, icon: '☀️' },
@@ -489,7 +500,51 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </div>
           </div>
 
-          {/* 6. 界面语言切换 (置于最底部) */}
+          {/* 6. 默认 Shell 与系统通知 */}
+          <SectionTitle>{tr.defaultShell}</SectionTitle>
+          <div className="space-y-2.5">
+            <div className="rounded-xl border border-line/70 bg-panel px-3.5 py-2.5">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-medium text-ink">{tr.defaultShell}</div>
+                  <div className="text-[11px] text-ink-2">{tr.defaultShellDesc}</div>
+                </div>
+              </div>
+              <select
+                value={shell}
+                onChange={(e) => setShell(e.target.value)}
+                className="font-mono-term w-full rounded-xl border border-line bg-canvas px-3 py-1.5 text-xs text-ink outline-none focus:border-brand"
+              >
+                <option value="auto">{tr.shellAuto}</option>
+                {shells.map((sh) => (
+                  <option key={sh.path} value={sh.kind}>
+                    {sh.name} ({sh.path})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-line/70 bg-panel px-3.5 py-2.5">
+              <div>
+                <div className="text-[12px] font-medium text-ink">{tr.notificationsTitle}</div>
+                <div className="text-[11px] text-ink-2">{tr.notificationsDesc}</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={notificationsEnabled}
+                onChange={(e) => {
+                  const next = e.target.checked
+                  setNotificationsEnabled(next)
+                  if (next) {
+                    void ensureWebNotificationPermission()
+                  }
+                }}
+                className="accent-brand h-4 w-4 cursor-pointer rounded"
+              />
+            </div>
+          </div>
+
+          {/* 7. 界面语言切换 (置于最底部) */}
           <SectionTitle>{tr.language}</SectionTitle>
           <div className="grid grid-cols-2 gap-2">
             {langOptions.map((opt) => (

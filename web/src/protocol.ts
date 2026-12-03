@@ -1,5 +1,5 @@
 /**
- * 与 server/src/protocol.ts 保持一致的前端侧协议定义。
+ * 与 crates/kissa-core/src/protocol.rs 保持一致的前端侧协议定义。
  */
 
 export type ClientMessage =

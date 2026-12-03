@@ -1,4 +1,4 @@
-//! Authentication middleware matching server/src/index.ts.
+//! Authentication and origin validation middleware for kissa-server.
 
 use axum::extract::Request;
 use axum::http::{header, StatusCode};

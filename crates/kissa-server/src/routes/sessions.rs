@@ -1,4 +1,4 @@
-//! Sessions endpoints matching server/src/index.ts.
+//! Session management endpoints for kissa-server.
 
 use crate::state::AppState;
 use axum::extract::{Path, State};

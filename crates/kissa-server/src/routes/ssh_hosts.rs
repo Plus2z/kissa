@@ -1,4 +1,4 @@
-//! SSH hosts history endpoints matching server/src/index.ts.
+//! SSH host history endpoints for kissa-server.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

@@ -1,4 +1,4 @@
-//! Danger rules endpoints matching server/src/index.ts.
+//! Danger rules endpoint for kissa-server.
 
 use axum::Json;
 use kissa_core::danger::{get_danger_rules, DangerRule};

@@ -1,7 +1,7 @@
 /**
  * WS 协议端到端测试:直接连本地服务,验证真相层与标注层。
  *
- * 用法:先启动服务(npm run dev -w server),再 node scripts/test-ws.mjs
+ * 用法:先启动服务(cargo run -p kissa-server),再 node scripts/test-ws.mjs
  */
 
 import WebSocket from 'ws'

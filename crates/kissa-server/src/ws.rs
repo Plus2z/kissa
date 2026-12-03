@@ -1,4 +1,4 @@
-//! WebSocket /ws endpoint matching server/src/index.ts.
+//! WebSocket /ws endpoint for kissa-server.
 
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};

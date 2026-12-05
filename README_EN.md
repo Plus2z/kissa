@@ -42,14 +42,19 @@
 
 ### 💬 Conversational Bubbles
 - **Decoupled Commands & Outputs**: Commands are right-aligned with current working directory (Cwd) and execution timestamps; outputs are neatly left-aligned.
-- **Smart Folding & Compression**: Outputs exceeding 30 lines are automatically folded in the middle (preserving the first 8 and last 8 lines) to prevent screen flooding. Single-line progress overwrites (`\r` refreshes from tools like `curl`, `wget`, or `pip`) are collapsed in place.
+- **Smart Folding & Live Viewport**: Outputs exceeding 30 lines are automatically folded in the middle (preserving the first 8 and last 8 lines); a built-in `vt100` virtual screen renders a Live Viewport for in-place multi-line/single-line progress updates (`dnf`, `docker`, `curl`, `wget`).
 - **📄 Pager Bubble (Document Cards)**: Long outputs from tools like `man`, `cat`, and `less` are rendered as responsive reading cards with line numbers, copy actions, full-screen toggle, and native pager navigation keys (`b`, `Space`, `/`, `q`).
 - **Structured Rendering**: Automatically recognizes `git diff` with unified syntax-highlighted additions/deletions and pure JSON formatted as interactive collapsible trees, with instant toggling back to raw text.
 - **Status & Exit Codes**: Live pulsating indicators during execution, green success badges, and clear red indicators for non-zero exit codes with millisecond-precision timing.
 
+### 👥 Persistent Contact Sidebar & Notifications
+- **WeChat-Style Multi-Session Sidebar**: Collapsible left contact list (`Ctrl+B`) showing local, sandbox, and SSH sessions with avatars, environment badges, live activity indicators, and latest output previews.
+- **Unread Badges & Status Highlights**: Background sessions accumulate red unread counts and highlight `[Input]` / `[Failed]` states in the sidebar, clearing automatically when switched into focus.
+- **Native Desktop Notifications**: Sends desktop notifications when background commands finish, fail, or await password input (`notify-send` on Linux, browser `Notification` API in Web mode).
+
 ### 🛡️ Resilient Dual-Layer Architecture (Truth Layer)
-- **Persistent Replay Buffer**: Continuously captures the full raw PTY byte stream in a 4MB rolling replay buffer.
-- **Instant Terminal Fallback**: Switch to a fully functional xterm.js view at any time from the top bar or context menu, featuring direct PTY keyboard interaction, dynamic window resizing (TIOCSWINSZ), and complete historical replay.
+- **Persistent Replay Buffer**: Continuously captures the full raw PTY byte stream in a 4MB rolling replay buffer backed by a `vt100` virtual screen state machine.
+- **Instant Terminal Fallback**: Switch to a fully functional `@xterm/xterm` view at any time (`Ctrl+\``), featuring direct PTY keyboard interaction, dynamic window resizing (TIOCSWINSZ), and complete historical replay.
 
 ### 🖥️ Full-Screen & TUI Program Awareness
 - **Dual-Channel Detection**:
@@ -69,10 +74,14 @@
 - **Connection Manager**: Dedicated SSH connection modal supporting `user@host[:port]`, complete with persistent history and quick reconnects.
 - **Device Identity**: Automatically reflects the remote hostname in the top bar while connected, returning seamlessly to the local machine identity upon disconnect.
 
-### ⚡ Programmable Tab Completion
-- Out-of-band completion engine dynamically invoking system `bash-completion` and `compgen` in the session's active directory without polluting session history.
-- Distinguishes commands, options, and file/directory paths while transparently piercing prefixes like `sudo`, `env`, and `nohup`.
-- Visual completion popup menu supporting Tab cycling, directional navigation, and Enter-to-apply.
+### 🐚 Multi-Shell Support & Smart Completion
+- **Native Bash / Zsh / Fish Integration**: Automatically detects available shells (or lets you pick a default in Settings / per new session), injecting OSC 133 markers non-invasively via `ZDOTDIR` proxies and shell event hooks without altering user dotfiles.
+- **Programmable Tab Completion**: Out-of-band completion engine with Rust native fast-paths and Bash / Zsh / Fish completion adapters, piercing prefixes like `sudo`, `env`, and `nohup`.
+- **Visual Candidate Popup**: Supports Tab cycling, arrow-key navigation, and automatic trailing slashes for directories.
+
+### ⌨️ Modern Input & Command Stickers
+- **Multi-line Editing & History Search**: Auto-expanding input bar (`Shift+Enter` for newlines, `Enter` to send), `Ctrl+R` fuzzy reverse history search overlay, and Fish-style inline ghost autosuggestions (`→` to accept, `Alt+→` word-by-word).
+- **Command Stickers**: Parameterized `{param}` command templates with `Tab` placeholder jumping, plus configurable custom sticker replies on command success, failure, or `sudo` password prompts.
 
 ### 🔒 Safety & Sandboxing
 - **Dual-Layer Dangerous Command Interception**: Client and server cooperate to trap destructive commands (e.g., `rm -rf /`, disk formatting, fork bombs), requiring explicit confirmation before execution.
@@ -113,7 +122,7 @@ sudo dnf install ./kissa-0.3.0-1.x86_64.rpm
 - **Rust**: >= 1.80 (`cargo` build toolchain)
 - **Node.js**: >= 18.0.0 (`npm`)
 - **System Libraries**: `webkit2gtk-4.1` (pre-installed on most modern Linux distributions)
-- **Bash**: Default system shell
+- **Shell**: Bash, Zsh, or Fish (auto-detected from `$SHELL`)
 
 #### 1. Clone and Install Dependencies
 ```bash
@@ -162,7 +171,7 @@ Kissa implements a decoupled, sideband streaming architecture:
 │  │     Enhanced Bubble Layer   │  │   Truth Layer (Core)  │ │
 │  │  - Virtualized Chat Stream  │  │  - xterm.js Visualizer│ │
 │  │  - Inline Prompt Forms      │  │  - 4MB Rolling Buffer │ │
-│  │  - Structured Views (Diff)  │  │  - Headless State Mach│ │
+│  │  - Structured Views (Diff)  │  │  - vt100 Virtual Screen│ │
 │  └──────────────▲──────────────┘  └───────────▲───────────┘ │
 └─────────────────┼─────────────────────────────┼─────────────┘
                   │ Structured Events            │ Raw Stream
@@ -171,14 +180,14 @@ Kissa implements a decoupled, sideband streaming architecture:
 │  ┌─────────────────────────────┐  ┌───────────────────────┐ │
 │  │     OSC 133 Tokio Actor     │  │  PTY Process Manager  │ │
 │  │  - Command Boundary (A/B/C) │  │  - portable-pty+killpg│ │
-│  │  - Sentinel SSH Engine      │  │  - Cascade PID Reaper │ │
-│  │  - Streaming UTF-8 Decoder  │  │  - Prefix-Aware Compl │ │
+│  │  - Sentinel SSH Engine      │  │  - Bash/Zsh/Fish Hook │ │
+│  │  - Multi-Session Broadcast  │  │  - Prefix-Aware Compl │ │
 │  └─────────────────────────────┘  └───────────────────────┘ │
 └──────────────────────────────┬──────────────────────────────┘
                                │
                     ┌──────────▼──────────┐
                     │      System PTY     │
-                    │   /bin/bash / SSH   │
+                    │  Bash/Zsh/Fish/SSH  │
                     └─────────────────────┘
 ```
 
@@ -198,11 +207,16 @@ Kissa implements a decoupled, sideband streaming architecture:
 | Shortcut | Action |
 | :--- | :--- |
 | `Enter` | Submits command / Applies highlighted completion candidate |
+| `Shift + Enter` | Inserts a newline for multi-line command editing |
 | `Tab` | Triggers programmable completion / Cycles through candidates |
 | `Shift + Tab` | Cycles backwards through completion candidates |
 | `↑` / `↓` | Navigates command history / Highlights completion items |
+| `→` / `Alt + →` | Accepts ghost autosuggestion / accepts next word |
+| `Ctrl + R` | Opens fuzzy reverse command history search |
+| `Ctrl + B` | Toggles the left session contact sidebar |
 | `Ctrl + C` | Sends `\x03` interrupt signal to running foreground processes |
 | `Ctrl + F` | Toggles full-text search bar with result navigation |
+| `Ctrl + \`` | Switches between Chat View and Terminal View |
 | `Esc` | Closes completion menu or active modal |
 
 ---
@@ -228,7 +242,7 @@ This isolates network access, mounts the host root as read-only, and restricts w
 ## 🛠️ Tech Stack
 
 - **Desktop Shell**: [Tauri v2](https://tauri.app/) (Native WebKitGTK engine, **4.6 MB** tiny footprint, cold start **< 150ms**)
-- **Core Engine**: [Rust](https://www.rust-lang.org/) (`kissa-core`) + [portable-pty](https://github.com/wez/wezterm/tree/main/pty) + [Tokio](https://tokio.rs/) (Actor concurrency state machine)
+- **Core Engine**: [Rust](https://www.rust-lang.org/) (`kissa-core`) + [portable-pty](https://github.com/wez/wezterm/tree/main/pty) + [Tokio](https://tokio.rs/) + [vt100](https://crates.io/crates/vt100)
 - **Frontend**: [React 18](https://react.dev/) + [TypeScript 5.7](https://www.typescriptlang.org/) + [Tailwind CSS v4](https://tailwindcss.com/)
 - **State Management**: [Zustand 5](https://github.com/pmndrs/zustand)
 - **Virtualization**: [React Virtuoso](https://virtuoso.dev/)
@@ -242,7 +256,7 @@ This isolates network access, mounts the host root as read-only, and restricts w
 Contributions, issues, and feature requests are welcome!
 
 ```bash
-# Run all tests (36 Rust native unit tests + 23 E2E protocol tests)
+# Run all tests (68 Rust native unit tests + 43 E2E protocol tests)
 npm test
 
 # Run frontend TypeScript type checking
